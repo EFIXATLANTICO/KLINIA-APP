@@ -200,7 +200,7 @@ def validate_production_security_config(*, protected_staging: bool = False) -> N
         problems.append("CORS_ORIGINS must not contain '*' in production")
     if settings.stripe_secret_key and not settings.stripe_webhook_secret:
         problems.append("STRIPE_WEBHOOK_SECRET is required when Stripe is enabled")
-    if not settings.superadmin_email or not settings.superadmin_password:
+    if settings.app_env == "production" and (not settings.superadmin_email or not settings.superadmin_password):
         problems.append("SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD are required for production support")
     if problems:
         app.state.backend_security_status = "attention"
@@ -250,8 +250,14 @@ def verify_existing_database() -> None:
                     raise RuntimeError(f"Missing {privilege} on {table.name}")
         admin = select(User.id).where(
             User.role == UserRole.superadmin, User.active.is_(True),
-            func.lower(User.email) == settings.superadmin_email.strip().lower(),
         )
+        if settings.superadmin_email is not None:
+            email = settings.superadmin_email.strip().lower()
+            if settings.app_env == "staging" and not email:
+                raise RuntimeError("Invalid superadmin configuration")
+            admin = admin.where(func.lower(User.email) == email)
+        if settings.app_env == "staging":
+            admin = admin.limit(1)
         if conn.execute(admin).scalar_one_or_none() is None:
             raise RuntimeError("Active superadmin not found")
 
