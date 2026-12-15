@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_name: str = "Klinia"
     app_env: str = "local"
+    verify_only_startup: bool = False
     database_url: str = "sqlite:///./klinia_local.db"
     jwt_secret: str = Field(default="dev-change-this-before-production")
     jwt_algorithm: str = "HS256"

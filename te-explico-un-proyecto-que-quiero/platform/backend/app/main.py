@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from jose import JWTError, jwt
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from .config import get_settings
@@ -232,8 +232,40 @@ def run_backend_setup() -> None:
             setup_log("finished successfully")
 
 
+def verify_existing_database() -> None:
+    validate_production_security_config()
+    if settings.app_env != "production" or engine.dialect.name != "postgresql":
+        raise RuntimeError("Verify-only startup requires production PostgreSQL")
+    with engine.begin() as conn:
+        conn.execute(text("SET TRANSACTION READ ONLY"))
+        conn.execute(text("SET LOCAL statement_timeout = '5s'"))
+        for table in Base.metadata.sorted_tables:
+            # Resolve every mapped column without loading customer records.
+            conn.execute(select(table).limit(0))
+            for privilege in ("INSERT", "UPDATE", "DELETE"):
+                if not conn.scalar(text("SELECT has_table_privilege(:name, :privilege)"),
+                                   {"name": table.name, "privilege": privilege}):
+                    raise RuntimeError(f"Missing {privilege} on {table.name}")
+        admin = select(User.id).where(
+            User.role == UserRole.superadmin, User.active.is_(True),
+            func.lower(User.email) == settings.superadmin_email.strip().lower(),
+        )
+        if conn.execute(admin).scalar_one_or_none() is None:
+            raise RuntimeError("Active superadmin not found")
+
+
 @app.on_event("startup")
 def startup() -> None:
+    if settings.verify_only_startup:
+        app.state.backend_setup_started_at = datetime.now(UTC).isoformat()
+        try:
+            verify_existing_database()
+        except Exception as exc:
+            app.state.backend_setup_status = "degraded"
+            raise RuntimeError(f"Database preflight failed: {type(exc).__name__}") from None
+        app.state.backend_setup_finished_at = datetime.now(UTC).isoformat()
+        app.state.backend_setup_status = "ready"
+        return
     if settings.app_env == "production":
         threading.Thread(target=run_backend_setup, name="klinia-backend-setup", daemon=True).start()
         return
