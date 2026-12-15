@@ -2,6 +2,7 @@ import unittest
 import httpx
 from unittest.mock import patch
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
@@ -429,8 +430,12 @@ class CalendarBookingTests(unittest.TestCase):
                 "primary": {
                     "busy": [
                         {
-                            "start": f"{self.booking_date}T11:00:00+02:00",
-                            "end": f"{self.booking_date}T12:00:00+02:00",
+                            "start": datetime.fromisoformat(self.booking_date).replace(
+                                hour=11, tzinfo=ZoneInfo(self.clinic.timezone)
+                            ).isoformat(),
+                            "end": datetime.fromisoformat(self.booking_date).replace(
+                                hour=12, tzinfo=ZoneInfo(self.clinic.timezone)
+                            ).isoformat(),
                         }
                     ]
                 }
