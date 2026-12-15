@@ -18,6 +18,7 @@ from jose import JWTError, jwt
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
+from .calendar_integration import delete_google_after_clinical_commit, lock_appointment_schedule, prepare_google_deletion, router as calendar_integration_router, sync_after_clinical_commit
 from .config import get_settings
 from .db import Base, engine, ensure_runtime_schema, get_db
 from .deps import current_subscribed_user, current_user, require_roles, require_subscribed_roles, require_superadmin
@@ -135,6 +136,7 @@ BREVO_EMAIL_API_URL = "https://api.brevo.com/v3/smtp/email"
 _google_jwks_cache: dict[str, object] = {"expires_at": 0.0, "keys": []}
 
 app = FastAPI(title=settings.app_name)
+app.include_router(calendar_integration_router)
 app.state.backend_setup_status = "pending"
 app.state.backend_setup_error = None
 app.state.backend_setup_started_at = None
@@ -185,9 +187,9 @@ def run_setup_step(name: str, callback, errors: list[str]) -> None:
         setup_log("%s completed in %.2fs", name, elapsed)
 
 
-def validate_production_security_config() -> None:
+def validate_production_security_config(*, protected_staging: bool = False) -> None:
     app.state.backend_security_status = "ok"
-    if settings.app_env != "production":
+    if settings.app_env != "production" and not protected_staging:
         return
     problems: list[str] = []
     if not settings.jwt_secret or settings.jwt_secret == "dev-change-this-before-production":
@@ -198,7 +200,7 @@ def validate_production_security_config() -> None:
         problems.append("CORS_ORIGINS must not contain '*' in production")
     if settings.stripe_secret_key and not settings.stripe_webhook_secret:
         problems.append("STRIPE_WEBHOOK_SECRET is required when Stripe is enabled")
-    if not settings.superadmin_email or not settings.superadmin_password:
+    if settings.app_env == "production" and (not settings.superadmin_email or not settings.superadmin_password):
         problems.append("SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD are required for production support")
     if problems:
         app.state.backend_security_status = "attention"
@@ -233,9 +235,9 @@ def run_backend_setup() -> None:
 
 
 def verify_existing_database() -> None:
-    validate_production_security_config()
-    if settings.app_env != "production" or engine.dialect.name != "postgresql":
-        raise RuntimeError("Verify-only startup requires production PostgreSQL")
+    if settings.app_env not in {"production", "staging"} or engine.dialect.name != "postgresql":
+        raise RuntimeError("Verify-only startup requires production or staging PostgreSQL")
+    validate_production_security_config(protected_staging=settings.app_env == "staging")
     with engine.begin() as conn:
         conn.execute(text("SET TRANSACTION READ ONLY"))
         conn.execute(text("SET LOCAL statement_timeout = '5s'"))
@@ -248,8 +250,14 @@ def verify_existing_database() -> None:
                     raise RuntimeError(f"Missing {privilege} on {table.name}")
         admin = select(User.id).where(
             User.role == UserRole.superadmin, User.active.is_(True),
-            func.lower(User.email) == settings.superadmin_email.strip().lower(),
         )
+        if settings.superadmin_email is not None:
+            email = settings.superadmin_email.strip().lower()
+            if settings.app_env == "staging" and not email:
+                raise RuntimeError("Invalid superadmin configuration")
+            admin = admin.where(func.lower(User.email) == email)
+        if settings.app_env == "staging":
+            admin = admin.limit(1)
         if conn.execute(admin).scalar_one_or_none() is None:
             raise RuntimeError("Active superadmin not found")
 
@@ -4448,6 +4456,7 @@ def create_appointment(payload: AppointmentCreate, user: User = Depends(require_
     if not service:
         raise HTTPException(status_code=404, detail="Service not found")
     end = appointment_end_from_payload(payload.start, payload.end, service)
+    lock_appointment_schedule(db, user.clinic_id, payload.date)
     validate_appointment_schedule(
         db,
         user.clinic_id,
@@ -4468,6 +4477,7 @@ def create_appointment(payload: AppointmentCreate, user: User = Depends(require_
     sync_appointment_payment_movement(db, user, appointment, service)
     audit_action(db, user, "create-appointment", "appointment", appointment.id)
     db.commit()
+    sync_after_clinical_commit(db, appointment)
     db.refresh(appointment)
     return appointment
 
@@ -4511,6 +4521,7 @@ def update_appointment(appointment_id: str, payload: AppointmentUpdate, user: Us
             requested_end = minutes_to_time(time_to_minutes(next_start) + current_duration)
     data["end"] = appointment_end_from_payload(next_start, requested_end, service)
     if not status_is_cancelled(next_status):
+        lock_appointment_schedule(db, user.clinic_id, next_date)
         validate_appointment_schedule(
             db,
             user.clinic_id,
@@ -4531,6 +4542,7 @@ def update_appointment(appointment_id: str, payload: AppointmentUpdate, user: Us
     action = "cancel-appointment" if data.get("status") == AppointmentStatus.cancelled and previous_status != AppointmentStatus.cancelled else "update-appointment"
     audit_action(db, user, action, "appointment", appointment.id, {"fields": sorted(data.keys())})
     db.commit()
+    sync_after_clinical_commit(db, appointment)
     db.refresh(appointment)
     return appointment
 
@@ -4581,6 +4593,9 @@ def delete_appointment(appointment_id: str, user: User = Depends(require_subscri
         if appointment.practitioner_id != user.practitioner.id:
             raise HTTPException(status_code=403, detail="Practitioners can only delete their own appointments")
     reconcile_appointment_patient_pack(db, user, appointment, force_revert=True)
+    google_sync_id = prepare_google_deletion(db, appointment)
+    google_clinic_id = user.clinic_id
     audit_action(db, user, "delete-appointment", "appointment", appointment.id)
     db.delete(appointment)
     db.commit()
+    delete_google_after_clinical_commit(db, google_clinic_id, google_sync_id)
