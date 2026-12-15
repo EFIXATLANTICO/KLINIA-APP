@@ -187,9 +187,9 @@ def run_setup_step(name: str, callback, errors: list[str]) -> None:
         setup_log("%s completed in %.2fs", name, elapsed)
 
 
-def validate_production_security_config() -> None:
+def validate_production_security_config(*, protected_staging: bool = False) -> None:
     app.state.backend_security_status = "ok"
-    if settings.app_env != "production":
+    if settings.app_env != "production" and not protected_staging:
         return
     problems: list[str] = []
     if not settings.jwt_secret or settings.jwt_secret == "dev-change-this-before-production":
@@ -235,9 +235,9 @@ def run_backend_setup() -> None:
 
 
 def verify_existing_database() -> None:
-    validate_production_security_config()
-    if settings.app_env != "production" or engine.dialect.name != "postgresql":
-        raise RuntimeError("Verify-only startup requires production PostgreSQL")
+    if settings.app_env not in {"production", "staging"} or engine.dialect.name != "postgresql":
+        raise RuntimeError("Verify-only startup requires production or staging PostgreSQL")
+    validate_production_security_config(protected_staging=settings.app_env == "staging")
     with engine.begin() as conn:
         conn.execute(text("SET TRANSACTION READ ONLY"))
         conn.execute(text("SET LOCAL statement_timeout = '5s'"))
