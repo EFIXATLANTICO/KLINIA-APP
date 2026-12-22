@@ -177,12 +177,16 @@
     return true;
   }
 
+  let availabilityRequest = 0;
   async function loadAvailability() {
-    const bookingDate = byId("booking-date").value;
+    // Invalidate pending responses even when the new date is incomplete.
+    const request = ++availabilityRequest;
+    const dateInput = byId("booking-date");
+    const bookingDate = dateInput.value;
     state.selectedSlot = null;
     state.slots = [];
     renderSlots();
-    if (!bookingDate || !state.serviceId) {
+    if (!bookingDate || bookingDate < dateInput.min || bookingDate > dateInput.max || !state.serviceId) {
       byId("slots-status").textContent = "Selecciona una fecha.";
       return;
     }
@@ -198,12 +202,14 @@
     if (state.practitionerId) params.set("practitioner_id", state.practitionerId);
     try {
       const response = await api(`/public/bookings/${encodeURIComponent(slug)}/availability?${params}`);
+      if (request !== availabilityRequest) return;
       state.slots = response.slots || [];
       byId("slots-status").textContent = state.slots.length
         ? `${state.slots.length} horario(s) disponible(s).`
         : "No hay huecos disponibles para esta fecha.";
       renderSlots();
     } catch (error) {
+      if (request !== availabilityRequest) return;
       byId("slots-status").textContent = "";
       showAlert(error.message || "No se pudo consultar la disponibilidad. Inténtalo de nuevo.");
     }
