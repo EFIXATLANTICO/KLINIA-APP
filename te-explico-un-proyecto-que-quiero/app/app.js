@@ -244,12 +244,12 @@ function loadClinicStateFor(clinicKey, key, fallback) {
 }
 
 function loadClinicState(key, fallback) {
-  if (recordKeys.has(key) && activeClinicKey !== demoClinicKey) return fallback;
+  if ((key === "patients" || recordKeys.has(key)) && activeClinicKey !== demoClinicKey) return fallback;
   return loadClinicStateFor(activeClinicKey, key, fallback);
 }
 
 function saveClinicState(key, value) {
-  if (recordKeys.has(key) && activeClinicKey !== demoClinicKey) return;
+  if ((key === "patients" || recordKeys.has(key)) && activeClinicKey !== demoClinicKey) return;
   if (typeof window === "undefined" || typeof localStorage === "undefined") {
     return;
   }
@@ -398,6 +398,7 @@ function bindNoteForm(id) {
   selectedClinicalNoteId = null;
   $("#clinical-note-dialog")?.close();
   $("#patient-consent-dialog")?.close();
+  $("#legal-representative-dialog")?.close();
   clearPatientConsentCanvas();
 }
 
@@ -413,6 +414,10 @@ function resetRecordSession() {
   noteDrafts.clear();
   patientProfileOpen = false;
   $("#patient-detail").classList.add("hidden");
+  $("#patient-dialog")?.close();
+  $("#patient-form")?.reset();
+  $("#patients-table").replaceChildren();
+  patients = [];
   $("#clinical-notes").replaceChildren();
   $("#patient-consents").replaceChildren();
   clinicalNotes = [];
@@ -4188,9 +4193,9 @@ function setupAccessTokenPasswordDialog() {
 function apiPatientToUi(patient, previous = {}) {
   const meta = parseBackendMetadata(patient.metadata_json);
   return {
-    ...previous,
     ...meta,
     id: patient.id,
+    backendUpdatedAt: patient.updated_at,
     name: patient.name || meta.name || `${meta.firstName || ""} ${meta.lastName || ""}`.trim(),
     phone: patient.phone || "",
     email: patient.email || "",
@@ -4201,31 +4206,17 @@ function apiPatientToUi(patient, previous = {}) {
 }
 
 function uiPatientToApi(patient) {
+  const keys = ["firstName", "lastName", "dni", "sex", "birthDate", "occupation",
+    "municipality", "city", "postalCode", "address", "hasLegalRepresentative",
+    "legalRepresentativeWasMinor", "legalRepresentativeAdultReview", "legalRepresentativeReviewedAt"];
   return {
     name: patient.name,
     phone: patient.phone && patient.phone !== "No indicado" ? patient.phone : null,
     email: patient.email || null,
     alert: patient.alert || null,
     status: patient.status || "Activo",
-    metadata_json: backendMetadataJson(patient, [
-      "name",
-      "firstName",
-      "lastName",
-      "phone",
-      "email",
-      "dni",
-      "dniFileName",
-      "dniFileData",
-      "sex",
-      "birthDate",
-      "occupation",
-      "municipality",
-      "city",
-      "postalCode",
-      "alert",
-      "status",
-      "last"
-    ])
+    expected_updated_at: patient.backendUpdatedAt,
+    metadata_json: JSON.stringify(Object.fromEntries(keys.filter(key => key in patient).map(key => [key, patient[key]])))
   };
 }
 
@@ -4421,8 +4412,10 @@ function patientShowsLegalRepresentative(patient) {
 }
 
 async function persistPatientLegalRepresentativeState(patient, changes) {
+  const session = recordSession;
   const nextPatient = { ...patient, ...changes };
   const saved = await savePatientToBackend(nextPatient, patient.id);
+  if (recordSession !== session) return;
   patients = patients.map((item) => String(item.id) === String(patient.id) ? saved : item);
   saveClinicState("patients", patients);
   return saved;
@@ -4773,7 +4766,11 @@ async function savePatientToBackend(patient, previousId = "") {
     }
     return patient;
   }
-  const { method, path } = backendWriteTarget("/patients", previousId);
+  const method = previousId ? "PATCH" : "POST";
+  const path = previousId ? "/patients/" + encodeURIComponent(previousId) : "/patients";
+  if (previousId && (!patient.backendUpdatedAt || previousId !== patient.id)) {
+    throw new Error("Ficha sin verificar. Actualiza la lista antes de editar.");
+  }
   const saved = await backendRequest(path, {
     method,
     body: JSON.stringify(uiPatientToApi(patient))
@@ -5135,11 +5132,7 @@ async function bootstrapBackendDataIfNeeded(apiData) {
   };
   let { apiPatients, apiPractitioners, apiRooms, apiServices, apiAppointments } = apiData;
 
-  if (!apiPatients.length && patients.length) {
-    const uploaded = await uploadLocalCollectionToBackend(patients, savePatientToBackend);
-    apiPatients = uploaded.items;
-    maps.patients = uploaded.idMap;
-  }
+  // An empty server response is not permission to re-create cached patients.
   if (!apiPractitioners.length && practitioners.length) {
     const uploaded = await uploadLocalCollectionToBackend(practitioners, savePractitionerToBackend);
     apiPractitioners = uploaded.items;
@@ -8302,8 +8295,7 @@ function openPatientProfile(patientId) {
   }
   selectedPatientId = patientId;
   patientProfileOpen = true;
-  document.body.classList.add("patient-profile-open");
-  renderPatientDetail();
+  if (!renderPatientDetail()) return;
   setPatientProfileTab("info");
   refreshLegalRepresentativesForPatient(patientId)
     .then(() => {
@@ -8512,7 +8504,8 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
       </div>`;
 
   $("#patient-has-legal-representative")?.addEventListener("change", async (event) => {
-    const shouldEnable = event.currentTarget.checked;
+    const checkbox = event.currentTarget;
+    const shouldEnable = checkbox.checked;
     if (!shouldEnable) {
       const confirmed = await showConfirm({
         title: "Desactivar representación",
@@ -8521,11 +8514,12 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
         variant: "danger"
       });
       if (!confirmed) {
-        event.currentTarget.checked = true;
+        checkbox.checked = true;
         return;
       }
     }
-    event.currentTarget.disabled = true;
+    if (!samePatient(patient.id)) return;
+    checkbox.disabled = true;
     try {
       await persistPatientLegalRepresentativeState(patient, {
         hasLegalRepresentative: shouldEnable,
@@ -8535,10 +8529,10 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
       renderPatientDetail();
       if (shouldEnable) setPatientProfileTab("legal-representative");
     } catch (saveError) {
-      event.currentTarget.checked = !shouldEnable;
+      checkbox.checked = !shouldEnable;
       showToast(`No se pudo actualizar la representación: ${saveError.message}`, "error");
     } finally {
-      event.currentTarget.disabled = false;
+      checkbox.disabled = false;
     }
   });
 
@@ -8581,7 +8575,7 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
         </div>
       </div>`
     : "";
-  $("[data-legal-adult-review]").forEach((button) => {
+  $$("[data-legal-adult-review]").forEach((button) => {
     button.addEventListener("click", async () => {
       const decision = button.dataset.legalAdultReview;
       try {
@@ -8649,9 +8643,9 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
         </article>`;
     }).join("");
 
-  $("[data-edit-legal-representative]").forEach((button) => button.addEventListener("click", () => openLegalRepresentativeDialog(button.dataset.editLegalRepresentative)));
-  $("[data-toggle-legal-representative]").forEach((button) => button.addEventListener("click", async () => {
-    const representative = legalRepresentatives.find((item) => String(item.id) === String(button.dataset.toggleLegalRepresentative));
+  $$("[data-edit-legal-representative]").forEach((button) => button.addEventListener("click", () => openLegalRepresentativeDialog(button.dataset.editLegalRepresentative)));
+  $$("[data-toggle-legal-representative]").forEach((button) => button.addEventListener("click", async () => {
+    const representative = legalRepresentativesForPatient(patient.id).find((item) => String(item.id) === String(button.dataset.toggleLegalRepresentative));
     if (!representative) return;
     if (representative.isActive) {
       const confirmed = await showConfirm({
@@ -8672,11 +8666,11 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
       button.disabled = false;
     }
   }));
-  $("[data-open-legal-document]").forEach((button) => button.addEventListener("click", () => {
+  $$("[data-open-legal-document]").forEach((button) => button.addEventListener("click", () => {
     const documentItem = legalRepresentativeDocuments.find((item) => String(item.id) === String(button.dataset.openLegalDocument));
     if (documentItem?.dataUrl) openDataUrlDocument(documentItem.dataUrl, documentItem.fileName);
   }));
-  $("[data-delete-legal-document]").forEach((button) => button.addEventListener("click", async () => {
+  $$("[data-delete-legal-document]").forEach((button) => button.addEventListener("click", async () => {
     const confirmed = await showConfirm({
       title: "Eliminar documento",
       message: "¿Deseas eliminar este documento acreditativo?",
@@ -8691,8 +8685,8 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
       showToast(`No se pudo eliminar el documento: ${deleteError.message}`, "error");
     }
   }));
-  $("[data-upload-legal-document]").forEach((button) => button.addEventListener("click", async () => {
-    const representative = legalRepresentatives.find((item) => String(item.id) === String(button.dataset.uploadLegalDocument));
+  $$("[data-upload-legal-document]").forEach((button) => button.addEventListener("click", async () => {
+    const representative = legalRepresentativesForPatient(patient.id).find((item) => String(item.id) === String(button.dataset.uploadLegalDocument));
     const fileInput = document.querySelector(`[data-legal-document-file="${CSS.escape(button.dataset.uploadLegalDocument)}"]`);
     const typeSelect = document.querySelector(`[data-legal-document-type="${CSS.escape(button.dataset.uploadLegalDocument)}"]`);
     const file = fileInput?.files?.[0];
@@ -8714,7 +8708,9 @@ function openLegalRepresentativeDialog(representativeId = "") {
   const form = $("#legal-representative-form");
   const dialog = $("#legal-representative-dialog");
   if (!form || !dialog || !selectedPatientId) return;
-  const representative = legalRepresentatives.find((item) => String(item.id) === String(representativeId));
+  const representative = legalRepresentativesForPatient(selectedPatientId).find(item => String(item.id) === String(representativeId));
+  if (representativeId && !representative) return;
+  form.dataset.patient = selectedPatientId;
   selectedLegalRepresentativeId = representative?.id || "";
   form.reset();
   form.elements.firstName.value = representative?.firstName || "";
@@ -8750,7 +8746,8 @@ function setupLegalRepresentatives() {
     event.preventDefault();
     const form = event.currentTarget;
     const error = $("#legal-representative-error");
-    if (!selectedPatientId) return;
+    if (!samePatient(form.dataset.patient)) return;
+    const session = recordSession;
     const payload = {
       id: selectedLegalRepresentativeId,
       patientId: selectedPatientId,
@@ -8798,15 +8795,19 @@ function setupLegalRepresentatives() {
     const submitButton = $("#save-legal-representative");
     submitButton.disabled = true;
     try {
-      await saveLegalRepresentativeToBackend(payload, selectedLegalRepresentativeId);
-      const patient = byId(patients, selectedPatientId);
+      if (session !== recordSession || !samePatient(payload.patientId) || selectedLegalRepresentativeId !== payload.id) return;
+      await saveLegalRepresentativeToBackend(payload, payload.id);
+      if (session !== recordSession || !samePatient(payload.patientId)) return;
+      const patient = byId(patients, payload.patientId);
       if (patient && (!patient.hasLegalRepresentative || (patientIsMinor(patient) && !patient.legalRepresentativeWasMinor))) {
         await persistPatientLegalRepresentativeState(patient, {
           hasLegalRepresentative: true,
           legalRepresentativeWasMinor: patient.legalRepresentativeWasMinor || patientIsMinor(patient)
         });
       }
-      await refreshLegalRepresentativesForPatient(selectedPatientId);
+      if (session !== recordSession || !samePatient(payload.patientId)) return;
+      await refreshLegalRepresentativesForPatient(payload.patientId);
+      if (session !== recordSession || !samePatient(payload.patientId)) return;
       $("#legal-representative-dialog").close();
       renderPatientDetail();
       showToast("Representante guardado.");
@@ -8821,14 +8822,29 @@ function setupLegalRepresentatives() {
 
 function renderPatientDetail() {
   const detail = $("#patient-detail");
+  // Fail closed: never display the next name with any part of the previous chart.
+  detail.classList.add("hidden");
   const patient = byId(patients, selectedPatientId);
   if (!patient || !patientProfileOpen) {
-    detail.classList.add("hidden");
     document.body.classList.remove("patient-profile-open");
-    return;
+    return false;
   }
+  try {
+    renderPatientContents(patient);
+    detail.classList.remove("hidden");
+    return true;
+  } catch {
+    for (const selector of ["#patient-detail-name", "#patient-detail-data", "#patient-consents",
+        "#clinical-notes", "#patient-appointments", "#legal-representatives-list"]) {
+      $(selector)?.replaceChildren();
+    }
+    closePatientProfile();
+    showToast("No se pudo verificar la ficha completa. Se ha cerrado por seguridad.", "error");
+    return false;
+  }
+}
 
-  detail.classList.remove("hidden");
+function renderPatientContents(patient) {
   bindNoteForm(patient.id);
   document.body.classList.add("patient-profile-open");
   populateClinicalTemplateSelectors();
@@ -12151,6 +12167,10 @@ function kliniaLocalStorageSnapshot() {
   }
   for (const key of clinicScopedCollectionKeys) {
     const storageKey = "klinia:" + clinicStateKey(key);
+    if (key === "patients") {
+      data[storageKey] = JSON.stringify(patients);
+      continue;
+    }
     const value = localStorage.getItem(storageKey);
     if (!recordKeys.has(key) && value) {
       data[storageKey] = JSON.stringify(JSON.parse(value), (field, entry) =>
@@ -15529,6 +15549,7 @@ function setupAppointmentDetail() {
 
 function resetPatientForm(form = $("#patient-form")) {
   form.reset();
+  form.dataset.version = "";
   form.dataset.editingPatientId = "";
   form.querySelector(".modal-header h2").textContent = "Alta paciente";
   form.querySelector('button[type="submit"]').textContent = "Guardar paciente";
@@ -15542,7 +15563,8 @@ function openPatientEditor(patientId) {
   if (!patient || !form || !canManageOperations()) return;
   resetPatientForm(form);
   form.dataset.editingPatientId = patient.id;
-  form.elements.firstName.value = patient.firstName || "";
+  form.dataset.version = patient.backendUpdatedAt || "";
+  form.elements.firstName.value = patient.firstName || (patient.lastName ? "" : patient.name);
   form.elements.lastName.value = patient.lastName || "";
   form.elements.dni.value = patient.dni || "";
   form.elements.sex.value = patient.sex || "";
@@ -15623,13 +15645,24 @@ function setupPatientDialog() {
       return;
     }
 
-    const existingPatient = byId(patients, form.dataset.editingPatientId);
+    const session = recordSession;
+    const editingPatientId = form.dataset.editingPatientId;
+    const version = form.dataset.version;
+    const existingPatient = byId(patients, editingPatientId);
+    if (editingPatientId && (!existingPatient || (backendDataEnabled() && version !== existingPatient.backendUpdatedAt))) {
+      setInlineError("#patient-form-error", "Ficha modificada. Vuelve a abrirla para revisar los cambios.");
+      return;
+    }
     const duplicatePatient = patientDuplicateFor(form, form.dataset.editingPatientId);
     if (duplicatePatient) {
       setInlineError("#patient-form-error", "Coincidencia de nombre o documento. Verifica la identidad en Pacientes. No se ha cambiado de ficha.");
       return;
     }
     const dniFile = form.elements.dniFile?.files?.[0];
+    if (!isDemoClinic() && (dniFile || form.elements.removeDniFile?.checked)) {
+      setInlineError("#patient-form-error", "El archivo de identidad no se puede sincronizar. No se ha guardado la ficha. Retira el archivo para guardar el resto.");
+      return;
+    }
     const removeDniFile = Boolean(form.elements.removeDniFile?.checked);
     let dniFileData = removeDniFile ? "" : (existingPatient?.dniFileData || "");
     let dniFileName = removeDniFile ? "" : (existingPatient?.dniFileName || "");
@@ -15647,7 +15680,8 @@ function setupPatientDialog() {
       dniFileName = dniFile.name;
     }
     const localPatient = {
-      id: form.dataset.editingPatientId || `p${Date.now()}`,
+      id: editingPatientId || crypto.randomUUID(),
+      backendUpdatedAt: version || undefined,
       firstName: form.elements.firstName?.value.trim() || "",
       lastName: form.elements.lastName?.value.trim() || "",
       name: patientName,
@@ -15700,12 +15734,16 @@ function setupPatientDialog() {
 
     if (backendDataEnabled()) {
       try {
-        const savedPatient = await savePatientToBackend(localPatient, form.dataset.editingPatientId || "");
+        if (session !== recordSession || editingPatientId !== form.dataset.editingPatientId || !dialog.open) return;
+        const savedPatient = await savePatientToBackend(localPatient, editingPatientId);
+        if (session !== recordSession || editingPatientId !== form.dataset.editingPatientId || !dialog.open) return;
         finish(savedPatient);
       } catch (error) {
         const errorBox = $("#patient-form-error");
         if (errorBox) {
-          errorBox.textContent = `No se pudo guardar: ${error.message}`;
+          errorBox.textContent = error.status === 409
+            ? "La ficha ha cambiado en otra sesión. Revisa la versión actual antes de editar."
+            : "No se pudo confirmar el guardado. Revisa la ficha antes de repetir.";
           errorBox.classList.add("visible");
         }
       }

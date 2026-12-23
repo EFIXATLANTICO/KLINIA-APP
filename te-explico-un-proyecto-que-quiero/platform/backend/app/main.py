@@ -3946,9 +3946,27 @@ def create_patient(payload: PatientCreate, user: User = Depends(require_subscrib
 @app.patch("/patients/{patient_id}", response_model=PatientOut)
 def update_patient(patient_id: str, payload: PatientUpdate, user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff)), db: Session = Depends(get_db)) -> Patient:
     require_patient_section(db, user)
-    patient = clinic_item_or_404(db, Patient, patient_id, user.clinic_id)
-    apply_update(patient, payload)
-    audit_action(db, user, "update-patient", "patient", patient.id, {"fields": sorted(payload.model_dump(exclude_unset=True).keys())})
+    patient = db.scalar(select(Patient).where(
+        Patient.id == patient_id, Patient.clinic_id == user.clinic_id
+    ).with_for_update())
+    if not patient:
+        raise HTTPException(404, "Patient not found")
+    if not payload.expected_updated_at or payload.expected_updated_at != patient.updated_at:
+        raise HTTPException(409, "Patient record changed")
+    fields = payload.model_dump(exclude_unset=True, exclude={"expected_updated_at"})
+    if "metadata_json" in fields:
+        try:
+            previous = json.loads(patient.metadata_json or "{}")
+            changes = json.loads(fields["metadata_json"] or "{}")
+            if not isinstance(previous, dict) or not isinstance(changes, dict):
+                raise ValueError()
+        except ValueError:
+            raise HTTPException(422, "Invalid patient metadata") from None
+        fields["metadata_json"] = json.dumps({**previous, **changes}, ensure_ascii=False)
+    for field, value in fields.items():
+        setattr(patient, field, value)
+    patient.updated_at = datetime.now(UTC)
+    audit_action(db, user, "update-patient", "patient", patient.id, {"fields": sorted(fields)})
     db.commit()
     db.refresh(patient)
     return patient

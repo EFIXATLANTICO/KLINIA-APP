@@ -85,6 +85,16 @@ def drill():
     assert staff.get("/appointments").status_code == 200
     assert all(not x["alert"] for x in staff.get("/patients").json())
     print("PASS restricted staff, agenda and no self-grant")
+    current = next(item for item in a.get("/patients").json() if item["id"] == "a1")
+    def patch_patient(value):
+        return a.patch("/patients/a1", json={"expected_updated_at":current["updated_at"],
+            "metadata_json":json.dumps({"city":value, "hasLegalRepresentative": True})}).status_code
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(patch_patient, ["One", "Two"])) == [200, 409]
+    assert b.patch("/patients/a1", json={"name":"Wrong"}).status_code == 404
+    assert staff.patch("/patients/a1", json={"name":"Wrong"}).status_code == 403
+    assert a.patch("/patients/a1", json={"name":"Stale"}).status_code == 409
+    print("PASS patient concurrent edit, clinic and permission checks")
 
     def read(client, path):
         response = client.get(path)

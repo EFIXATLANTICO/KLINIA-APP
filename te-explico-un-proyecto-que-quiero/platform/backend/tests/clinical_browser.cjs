@@ -51,6 +51,16 @@ async function exercise(browser, mobile) {
       await click("#save-patient-consent");
       await page.waitForSelector("#patient-consent-dialog",{state:"hidden"});
       assert.equal(await page.locator(".consent-card").count(),1);
+      await click("#close-patient-detail");
+      await open("a1","history");
+      await page.waitForLoadState("networkidle");
+      await click("#close-patient-detail");
+      await page.evaluate(()=>{byId(patients,"a2").hasLegalRepresentative = true});
+      await open("a2","history");
+      assert.equal(await page.locator("#patient-detail-name").textContent(),"Fixture a2");
+      assert.equal(await page.locator("#clinical-notes [data-edit-note=n]").isVisible(),true);
+      assert.ok(errors.some(x=>String(x).includes("forEach")));
+      console.log("REPRODUCED: patient B heading and persisted patient A note visible after representative render error");
       return;
     }
     phase="homonyms and export scope";
@@ -67,6 +77,21 @@ async function exercise(browser, mobile) {
         return Object.keys(kliniaLocalStorageSnapshot().data).every(key=>key.startsWith("klinia:"+clinicStateKey("")));
       } finally { patients=previous }
     }));
+    phase="patient switch";
+    await open("a1","info");
+    phase="patient metadata";
+    await click("#edit-patient-from-detail");
+    if (mobile) {
+      assert.equal(await page.inputValue("#patient-form [name=lastName]"), "Fixture");
+      assert.equal(await page.inputValue("#patient-form [name=birthDate]"), "1999-02-01");
+      assert.ok(await page.evaluate(()=>byId(patients,"a1").hasLegalRepresentative));
+    }
+    await fill("#patient-form [name=firstName]","Test");
+    await fill("#patient-form [name=lastName]","Fixture");
+    await fill("#patient-form [name=birthDate]","1999-02-01");
+    await click("#patient-form [type=submit]");
+    await page.waitForSelector("#patient-dialog",{state:"hidden"});
+    await click("#close-patient-detail");
     phase="patient switch";
     await open("a1","history");
     await fill("#clinical-note-form textarea","draft A");
@@ -119,11 +144,24 @@ async function exercise(browser, mobile) {
     assert.ok(Buffer.from(recovered.split(",")[1],"base64").equals(pdf));
     assert.equal(await page.locator("[data-delete-patient-consent]:enabled").count(),0);
     phase="rapid patient switch and navigation";
+    await page.evaluate(()=>{byId(patients,"a2").hasLegalRepresentative=true});
     await page.evaluate(()=>{
       for (let i=0;i<8;i++) openPatientProfile(i%2 ? "a2" : "a1");
     });
     await page.waitForLoadState("networkidle");
     assert.equal(await page.locator("#clinical-notes .clinical-note-card, #patient-consents .consent-card").count(),0);
+    assert.equal(await page.locator("#patient-detail-name").textContent(),"Fixture a2");
+    assert.ok(await page.evaluate(()=>{
+      const original = renderLegalRepresentativeSection;
+      try {
+        openPatientProfile("a1");
+        renderLegalRepresentativeSection = () => { throw new Error("synthetic render failure") };
+        openPatientProfile("a2");
+        return document.querySelector("#patient-detail").classList.contains("hidden") &&
+          !document.querySelector("#clinical-notes .clinical-note-card, #patient-consents .consent-card");
+      } finally { renderLegalRepresentativeSection = original }
+    }));
+    await open("a2","history");
     await click("#close-patient-detail");
     for (const section of ["agenda","facturacion","rendimiento","configuracion","permisos","pacientes"]) {
       if (await page.locator("#mobile-menu-toggle[aria-expanded=false]").isVisible()) await click("#mobile-menu-toggle");
@@ -140,7 +178,7 @@ async function exercise(browser, mobile) {
       return false;
     }),false);
     assert.equal(errors.length,0);
-    console.log("PASS",mobile?"mobile":"desktop","switch, edit, draft PDF, signing, reload, login, SW");
+    console.log("PASS",mobile?"mobile":"desktop","patient edit, representative, rapid switch, fail-closed, draft PDF, signing, reload, login, SW");
   } catch(e) {
     console.log(await page.evaluate(()=>[document.querySelector("#patient-consent-error").textContent,
       [...document.querySelectorAll("#patient-consent-form :invalid")].map(el=>el.name),

@@ -478,6 +478,7 @@ class PatientCreate(PatientBase):
 
 
 class PatientUpdate(BaseModel):
+    expected_updated_at: datetime | None = None
     name: str | None = Field(default=None, min_length=1, max_length=180)
     phone: str | None = None
     email: EmailStr | None = None
@@ -488,6 +489,7 @@ class PatientUpdate(BaseModel):
 
 class PatientOut(PatientBase):
     id: str
+    updated_at: datetime | None = None
 
     model_config = {"from_attributes": True}
 
