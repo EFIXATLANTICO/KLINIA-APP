@@ -1,10 +1,10 @@
-const KLINIA_CACHE = "klinia-20260806-legal-representatives";
+const KLINIA_CACHE = "klinia-clinical-integrity-1";
 const KLINIA_PWA_ASSET_CACHE = "klinia-pwa-assets-20260728-icons-v2";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css?v=20260806-legal-representatives",
-  "./app.js?v=20260806-legal-representatives",
+  "./app.js?v=clinical-integrity-1",
   "./offline.html",
   "./assets/klinia-logo.svg"
 ];
@@ -49,8 +49,9 @@ self.addEventListener("fetch", (event) => {
 
   const requestUrl = new URL(event.request.url);
   if (requestUrl.origin !== self.location.origin) return;
+  if (event.request.headers.has("Authorization") || requestUrl.pathname.startsWith("/api/")) return;
 
-  if (event.request.mode === "navigate") {
+  if (event.request.mode === "navigate" && ["/", "/index.html"].includes(requestUrl.pathname) && !requestUrl.search) {
     event.respondWith(
       fetch(event.request, { cache: "no-store" })
         .then((response) => {
@@ -93,16 +94,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request)
-        .then((response) => {
-          const copy = response.clone();
-          caches.open(KLINIA_CACHE).then((cache) => cache.put(event.request, copy)).catch(() => null);
-          return response;
-        })
-        .catch(() => caches.match("./offline.html"));
-    })
-  );
+  if (requestUrl.pathname === "/assets/klinia-logo.svg") {
+    event.respondWith(caches.match(event.request).then(cached => cached || fetch(event.request)));
+  }
 });

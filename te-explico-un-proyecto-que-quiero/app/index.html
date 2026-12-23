@@ -1688,6 +1688,9 @@
               Documento
               <textarea name="body" rows="14" required></textarea>
             </label>
+            <label>PDF adjunto (máximo 5 MB)
+              <input name="pdf" type="file" accept="application/pdf,.pdf" />
+            </label>
           </section>
 
           <aside class="consent-signature-panel">
@@ -1701,6 +1704,7 @@
 
         <div class="modal-actions">
           <button class="secondary-button dialog-close" type="button" data-dialog-id="patient-consent-dialog">Cancelar</button>
+          <button class="secondary-button" type="submit" id="save-consent-draft">Guardar borrador</button>
           <button class="primary-button" type="submit" id="save-patient-consent">Guardar consentimiento firmado</button>
         </div>
       </form>
@@ -3024,7 +3028,7 @@
     </dialog>
 
     <script src="https://accounts.google.com/gsi/client?hl=es" async defer></script>
-    <script src="./app.js?v=20260806-legal-representatives"></script>
+    <script src="./app.js?v=clinical-integrity-1"></script>
   </body>
 </html>
 

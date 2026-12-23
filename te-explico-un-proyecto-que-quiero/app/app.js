@@ -244,10 +244,12 @@ function loadClinicStateFor(clinicKey, key, fallback) {
 }
 
 function loadClinicState(key, fallback) {
+  if (recordKeys.has(key) && activeClinicKey !== demoClinicKey) return fallback;
   return loadClinicStateFor(activeClinicKey, key, fallback);
 }
 
 function saveClinicState(key, value) {
+  if (recordKeys.has(key) && activeClinicKey !== demoClinicKey) return;
   if (typeof window === "undefined" || typeof localStorage === "undefined") {
     return;
   }
@@ -368,43 +370,167 @@ async function refreshPatientPacksFromBackend() {
   return patientPacks;
 }
 
-function clinicalNotesSaveErrorMessage(error) {
-  if (error?.status === 403) {
-    return "Tu usuario no tiene permiso para guardar el historial de este paciente.";
-  }
-  if (error?.status === 404) {
-    return "El servidor no tiene activado el guardado de historial clinico. Despliega la ultima version del backend.";
-  }
-  if (error?.status === 413) {
-    return "La nota o el archivo adjunto es demasiado grande para guardarse en la nube.";
-  }
-  if (error?.status === 422) {
-    return "El historial contiene datos con un formato no valido.";
-  }
-  return error?.message || "No se pudo guardar el historial clinico.";
+const recordKeys = new Set(["clinical-notes", "patient-consents", "consent-templates"]);
+const recordVersions = new Map();
+let recordEpoch = 0;
+let recordSession = 0;
+let recordSaving = false;
+const noteDrafts = new Map();
+const legacyRecordWarnings = new Set();
+
+function samePatient(id) {
+  return patientProfileOpen && id && String(selectedPatientId) === String(id)
+    && byId(patients, id) && $("#clinical-note-form").dataset.patient === String(id);
 }
 
-async function persistClinicalNotesState(options = {}) {
-  if (isSuperadminSession()) {
-    return true;
+function bindNoteForm(id) {
+  const form = $("#clinical-note-form");
+  const next = id ? String(id) : "";
+  if (form.dataset.patient === next) return;
+  if (form.dataset.patient) {
+    noteDrafts.set(form.dataset.patient, { reason: form.elements.reason.value, content: form.elements.content.value });
   }
-  saveClinicState("clinical-notes", clinicalNotes);
-  if (!canWriteSyncedClinicDataKey("clinical-notes")) {
-    if (backendAuthoritativeMode()) {
-      throw new Error("Tu usuario no tiene permiso para guardar el historial clinico.");
-    }
-    return true;
-  }
+  form.reset();
+  form.dataset.patient = next;
+  const draft = noteDrafts.get(next);
+  form.elements.reason.value = draft?.reason || "";
+  form.elements.content.value = draft?.content || "";
+  selectedClinicalNoteId = null;
+  $("#clinical-note-dialog")?.close();
+  $("#patient-consent-dialog")?.close();
+  clearPatientConsentCanvas();
+}
+
+function resetRecordSession() {
+  recordEpoch++;
+  recordSession++;
+  legacyRecordWarnings.clear();
+  legalRepresentatives = [];
+  legalRepresentativeDocuments = [];
+  loadedLegalRepresentativePatientIds.clear();
+  recordVersions.clear();
+  bindNoteForm(null);
+  noteDrafts.clear();
+  patientProfileOpen = false;
+  $("#patient-detail").classList.add("hidden");
+  $("#clinical-notes").replaceChildren();
+  $("#patient-consents").replaceChildren();
+  clinicalNotes = [];
+  patientConsents = [];
+  consentTemplates = [];
+}
+
+async function refreshRecords(epoch) {
+  if (recordSaving || epoch !== recordEpoch) return;
+  let responses;
   try {
-    await saveClinicDataToBackend("clinical-notes", clinicalNotes);
+    responses = await Promise.all([...recordKeys].map(key => backendRequest("/clinic-data/" + key, { cache: "no-store" })));
+  } catch (error) {
+    if (epoch !== recordEpoch || recordSaving) return;
+    if ([401, 403].includes(error.status)) {
+      recordVersions.clear();
+      clinicalNotes = [];
+      patientConsents = [];
+      consentTemplates = [];
+      closePatientProfile();
+      noteDrafts.clear();
+      $("#clinical-notes").replaceChildren();
+      $("#patient-consents").replaceChildren();
+    } else {
+      recordVersions.clear();
+      renderPatientDetail();
+      showToast("Historial sin verificar. No guardes cambios hasta recuperar la conexión.", "error");
+    }
+    return;
+  }
+  if (recordSaving || epoch !== recordEpoch) return;
+  const collections = responses.map(response => {
+    const items = JSON.parse(response.data_json);
+    if (!Array.isArray(items) || !response.revision) throw new Error("No se pudo verificar el historial.");
+    return items;
+  });
+  responses.forEach((response, i) => {
+    const key = response.key;
+    if (isOwner()) {
+      const local = loadClinicStateFor(activeClinicKey, key, []);
+      if (Array.isArray(local) && local.length) {
+        const remote = new Map(collections[i].map(item => [String(item.id), item]));
+        if (local.some(item => {
+          if (!item) return false;
+          const {clinicKey, ...fields} = item;
+          const saved = remote.get(String(item.id));
+          return !saved || Object.keys(fields).some(field => JSON.stringify(fields[field]) !== JSON.stringify(saved[field]));
+        })) legacyRecordWarnings.add(key);
+      }
+    }
+    if (recordVersions.get(key) === response.revision) return;
+    if (key === "clinical-notes") clinicalNotes = collections[i];
+    if (key === "patient-consents") patientConsents = collections[i];
+    if (key === "consent-templates") consentTemplates = collections[i];
+    recordVersions.set(key, response.revision);
+  });
+  renderPatientDetail();
+}
+
+async function commitRecords(key, items) {
+  const epoch = recordEpoch;
+  if (recordSaving) {
+    showToast("Hay un guardado en curso. Espera a que termine.", "warning");
+    return false;
+  }
+  recordSaving = true;
+  try {
+    if (isDemoClinic()) {
+      localStorage.setItem("klinia:" + clinicStateKey(key), JSON.stringify(items));
+    } else {
+      const expected = recordVersions.get(key);
+      if (!expected || !backendDataEnabled() || !isAuthenticated) throw new Error();
+      const saved = await backendRequest("/clinic-data/" + key, {
+        method: "PUT",
+        body: JSON.stringify({ data_json: JSON.stringify(items), expected_revision: expected })
+      });
+      if (epoch !== recordEpoch) return false;
+      if (!saved?.revision) throw new Error();
+      recordVersions.set(key, saved.revision);
+    }
+    recordEpoch++;
+    if (key === "clinical-notes") clinicalNotes = items;
+    if (key === "patient-consents") patientConsents = items;
+    if (key === "consent-templates") consentTemplates = items;
     return true;
   } catch (error) {
-    console.warn("Klinia clinical notes sync failed", error);
-    const message = clinicalNotesSaveErrorMessage(error);
-    if (options.toast !== false) {
+    const message = error.status === 409
+      ? "Hay cambios en otra sesión. No se ha sobrescrito la ficha. Revisa la versión actual antes de volver a editar."
+      : error.status === 403 ? "No tienes permiso para guardar este documento."
+      : error.status === 413 ? "Se supera el límite de almacenamiento. No se ha guardado."
+      : "Guardado no confirmado. Comprueba la conexión y revisa la ficha antes de repetir.";
+    if (epoch === recordEpoch) {
       showToast(message, "error");
+      const inline = document.querySelector("dialog[open] .form-error");
+      if (inline) {
+        inline.textContent = message;
+        inline.classList.add("visible");
+      }
     }
-    throw new Error(message);
+    return false;
+  } finally {
+    recordSaving = false;
+  }
+}
+
+async function clinicalAttachment(file, pdfOnly = false) {
+  if (!file) return "";
+  try {
+    if (!file.size || file.size > 5000000) throw new Error();
+    const data = await readFileAsDataUrl(file);
+    if (!data) throw new Error();
+    if (pdfOnly || /\.pdf$/i.test(file.name) || file.type === "application/pdf") {
+      if (!data.startsWith("data:application/pdf;base64,JVBERi0")) throw new Error();
+    }
+    return data;
+  } catch {
+    showToast("Archivo no válido o mayor de 5 MB. No se ha guardado.", "error");
+    return null;
   }
 }
 
@@ -961,7 +1087,6 @@ const googleAuthDebug = (() => {
 let sessionPacks = normalizeSessionPacks(loadClinicState("session-packs", []));
 let clinicLogo = loadClinicState("clinic-logo", "");
 let patientConsents = loadClinicState("patient-consents", []);
-ensurePatientConsentFiles();
 let patientPacks = normalizePatientPacks(loadClinicState("patient-packs", []));
 let manualBillingMovements = loadClinicState("manual-billing-movements", []);
 let attendanceRecords = loadClinicState("attendance-records", []);
@@ -1179,6 +1304,7 @@ function formatShortDate(value) {
 }
 
 function loadActiveClinicData(clinicKey = demoClinicKey) {
+  resetRecordSession();
   const account = clinicAccountByKey(clinicKey);
   activeClinicKey = account.key;
   saveState("active-clinic-key", activeClinicKey);
@@ -4166,11 +4292,13 @@ function apiLegalRepresentativeDocumentToUi(item) {
 }
 
 async function refreshLegalRepresentativesForPatient(patientId) {
+  const session = recordSession;
   if (!patientId || !backendDataEnabled()) {
     loadedLegalRepresentativePatientIds.add(String(patientId || ""));
     return legalRepresentatives.filter((item) => String(item.patientId) === String(patientId));
   }
   const items = await backendRequest(`/patients/${encodeURIComponent(patientId)}/legal-representatives`);
+  if (session !== recordSession) return [];
   legalRepresentatives = [
     ...legalRepresentatives.filter((item) => String(item.patientId) !== String(patientId)),
     ...items.map(apiLegalRepresentativeToUi)
@@ -4181,6 +4309,7 @@ async function refreshLegalRepresentativesForPatient(patientId) {
     const rows = await backendRequest(`/legal-representatives/${encodeURIComponent(representative.id)}/documents`);
     return rows.map(apiLegalRepresentativeDocumentToUi);
   }));
+  if (session !== recordSession) return [];
   legalRepresentativeDocuments = [
     ...legalRepresentativeDocuments.filter((item) => String(item.patientId) !== String(patientId)),
     ...documents.flat()
@@ -4854,7 +4983,9 @@ async function saveClinicDataToBackend(key, value) {
 }
 
 async function syncClinicDataCollection(key, localValue, fallback, normalizer = (value) => value) {
+  const session = recordSession;
   const backendValue = await loadClinicDataFromBackend(key, fallback);
+  if (session !== recordSession || !backendDataEnabled()) throw new Error("Sesión finalizada");
   const normalizedBackend = normalizer(backendValue ?? fallback);
   const normalizedLocal = normalizer(localValue ?? fallback);
   if (!isEmptySyncedClinicData(normalizedBackend)) {
@@ -4875,6 +5006,7 @@ async function syncImportedClinicDataBlobsToBackend() {
   }
   let synced = 0;
   for (const key of backendSyncedClinicDataKeys) {
+    if (recordKeys.has(key)) continue;
     const localValue = loadClinicState(key, null);
     if (!isEmptySyncedClinicData(localValue)) {
       await saveClinicDataToBackend(key, localValue);
@@ -6764,10 +6896,23 @@ function normalizePatientSearchName(value) {
     .replace(/\s+/g, " ");
 }
 
-function findPatientByExactName(value) {
+function matchingPatients(value) {
   const normalized = normalizePatientSearchName(value);
-  if (!normalized) return null;
-  return patients.find((patient) => normalizePatientSearchName(patient.name) === normalized) || null;
+  if (!normalized) return [];
+  return patients.filter(patient => normalizePatientSearchName(patient.name) === normalized);
+}
+
+function resolvePatientSuggestion(value) {
+  const matches = matchingPatients(value);
+  if (matches.length) return matches;
+  // Never interpret a stale disambiguation label as a new patient.
+  if (!value.includes(" · ficha ")) return [];
+  return patients.filter(patient => patientSuggestionLabel(patient) === value);
+}
+
+function patientSuggestionLabel(patient, ambiguous = matchingPatients(patient.name).length > 1) {
+  if (!ambiguous) return patient.name;
+  return patient.name + " · ficha " + String(patient.id).slice(-8);
 }
 
 function similarPatientsByName(value) {
@@ -6785,8 +6930,13 @@ function similarPatientsByName(value) {
 function renderAppointmentPatientSuggestions(form = $("#appointment-form")) {
   const datalist = $("#appointment-patient-suggestions");
   if (!form || !datalist) return;
+  const counts = new Map();
+  for (const patient of patients) {
+    const name = normalizePatientSearchName(patient.name);
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
   datalist.innerHTML = patients
-    .map((patient) => `<option value="${escapeHtml(patient.name || "")}">${escapeHtml(patient.phone || patient.email || "")}</option>`)
+    .map((patient) => `<option value="${escapeHtml(patientSuggestionLabel(patient, counts.get(normalizePatientSearchName(patient.name)) > 1))}">${escapeHtml(patient.phone || patient.email || "")}</option>`)
     .join("");
   updateAppointmentPatientCreateHint(form);
 }
@@ -6813,7 +6963,15 @@ function updateAppointmentPatientCreateHint(form = $("#appointment-form")) {
     updateAppointmentPackOptions(form);
     return;
   }
-  const exact = findPatientByExactName(value);
+  const matches = resolvePatientSuggestion(value);
+  if (matches.length > 1 || (!matches.length && value.includes(" · ficha "))) {
+    form.elements.patient.value = "";
+    populateAppointmentRepresentativeOptions(form, "");
+    updateAppointmentPackOptions(form);
+    hint.textContent = "Selecciona la ficha exacta y verifica la identidad antes de continuar.";
+    return;
+  }
+  const [exact] = matches;
   if (exact) {
     hint.textContent = `Paciente existente: ${exact.name}. Se usará esta ficha.`;
     hint.classList.remove("appointment-patient-create-ready");
@@ -6860,7 +7018,11 @@ async function resolveAppointmentFormPatient(form = $("#appointment-form")) {
   if (typedName.length < 3) {
     throw new Error("Escribe al menos 3 caracteres para crear o buscar un paciente.");
   }
-  const existing = findPatientByExactName(typedName);
+  const matches = resolvePatientSuggestion(typedName);
+  if (matches.length > 1 || (!matches.length && typedName.includes(" · ficha "))) {
+    throw new Error("Paciente ambiguo. Selecciona la ficha exacta de la lista.");
+  }
+  const [existing] = matches;
   if (existing) {
     form.elements.patient.value = existing.id;
     return existing.id;
@@ -8073,9 +8235,9 @@ function renderPatients() {
   $("#patients-table").innerHTML = patients
     .map((patient) => `
       <tr>
-        <td><button class="patient-link" type="button" data-patient-id="${patient.id}">${patient.name}</button></td>
-        <td>${patient.phone}</td>
-        <td>${patient.email || "No indicado"}</td>
+        <td><button class="patient-link" type="button" data-patient-id="${patient.id}">${escapeHtml(patient.name)}</button></td>
+        <td>${escapeHtml(patient.phone)}</td>
+        <td>${escapeHtml(patient.email || "No indicado")}</td>
         <td>${escapeHtml(patientLastAppointmentLabel(patient.id))}</td>
         <td>
           <details class="item-menu table-item-menu">
@@ -8133,6 +8295,11 @@ function patientDuplicateFor(form, editingPatientId = "") {
 }
 
 function openPatientProfile(patientId) {
+  if (!canAccessSection("pacientes") || !byId(patients, patientId)) {
+    closePatientProfile();
+    showToast("Ficha no disponible.", "warning");
+    return;
+  }
   selectedPatientId = patientId;
   patientProfileOpen = true;
   document.body.classList.add("patient-profile-open");
@@ -8153,6 +8320,7 @@ function openPatientProfile(patientId) {
 }
 
 function closePatientProfile() {
+  bindNoteForm(null);
   patientProfileOpen = false;
   document.body.classList.remove("patient-profile-open");
   $("#patient-detail")?.classList.add("hidden");
@@ -8661,17 +8829,18 @@ function renderPatientDetail() {
   }
 
   detail.classList.remove("hidden");
+  bindNoteForm(patient.id);
   document.body.classList.add("patient-profile-open");
   populateClinicalTemplateSelectors();
   refreshPatientPackTemplateSelector();
   $("#patient-detail-name").textContent = patient.name;
   $("#patient-detail-data").innerHTML = `
     <dt>Nombre</dt>
-    <dd>${patient.firstName || patient.name}</dd>
+    <dd>${escapeHtml(patient.firstName || patient.name)}</dd>
     <dt>Apellidos</dt>
-    <dd>${patient.lastName || "No indicado"}</dd>
+    <dd>${escapeHtml(patient.lastName || "No indicado")}</dd>
     <dt>DNI/NIE</dt>
-    <dd>${patient.dni || "No indicado"}</dd>
+    <dd>${escapeHtml(patient.dni || "No indicado")}</dd>
     <dt>Archivo DNI</dt>
     <dd>${patient.dniFileData ? `
       <div class="compact-actions patient-file-actions">
@@ -8681,23 +8850,23 @@ function renderPatientDetail() {
       </div>
     ` : "No adjuntado"}</dd>
     <dt>Sexo</dt>
-    <dd>${patient.sex || "No indicado"}</dd>
+    <dd>${escapeHtml(patient.sex || "No indicado")}</dd>
     <dt>Email</dt>
-    <dd>${patient.email || "No indicado"}</dd>
+    <dd>${escapeHtml(patient.email || "No indicado")}</dd>
     <dt>Fecha nacimiento</dt>
-    <dd>${patient.birthDate || "No indicada"}</dd>
+    <dd>${escapeHtml(patient.birthDate || "No indicada")}</dd>
     <dt>Ocupacion</dt>
-    <dd>${patient.occupation || "No indicada"}</dd>
+    <dd>${escapeHtml(patient.occupation || "No indicada")}</dd>
     <dt>Municipio</dt>
-    <dd>${patient.municipality || "No indicado"}</dd>
+    <dd>${escapeHtml(patient.municipality || "No indicado")}</dd>
     <dt>Ciudad</dt>
-    <dd>${patient.city || "No indicada"}</dd>
+    <dd>${escapeHtml(patient.city || "No indicada")}</dd>
     <dt>Codigo postal</dt>
-    <dd>${patient.postalCode || "No indicado"}</dd>
+    <dd>${escapeHtml(patient.postalCode || "No indicado")}</dd>
     <dt>Telefono</dt>
-    <dd>${patient.phone || "No indicado"}</dd>
+    <dd>${escapeHtml(patient.phone || "No indicado")}</dd>
     <dt>Alerta interna</dt>
-    <dd>${patient.alert || "Sin alertas"}</dd>
+    <dd>${escapeHtml(patient.alert || "Sin alertas")}</dd>
   `;
   renderLegalRepresentativeSection(patient);
 
@@ -8733,33 +8902,40 @@ function renderPatientDetail() {
     });
   });
 
-  ensurePatientConsentFiles();
   const consents = patientConsents.filter((item) => item.patientId === patient.id).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  const recordsReady = isDemoClinic() || recordVersions.size === recordKeys.size;
+  $("#add-patient-consent").disabled = !recordsReady;
+  $("#clinical-note-form button[type=submit]").disabled = !recordsReady;
   $("#patient-consents").innerHTML = consents.length
     ? consents.map((item) => `
       <article class="compact-item consent-card action-card">
         <div>
           <strong>${escapeHtml(item.templateName || "Consentimiento")}</strong>
           <span>${escapeHtml(item.createdAt)} - ${escapeHtml(patientConsentStatusText(item))}${item.city ? ` - ${escapeHtml(item.city)}` : ""}${item.signatureDate ? ` - ${escapeHtml(formatConsentDate(item.signatureDate))}` : ""}</span>
+          ${item.attachmentData ? `<button type="button" class="secondary-button" data-download-consent-pdf="${escapeHtml(item.id)}">Descargar PDF: ${escapeHtml(item.attachmentName)}</button>` : ""}
           ${item.signerType === "representative" ? `<span>Consentimiento firmado por ${escapeHtml(item.signerName || "Representante legal")}, ${escapeHtml(item.signerRelationship || "representante legal")} y representante legal del paciente.</span>` : ""}
-          ${item.fileData ? `
+          ${item.signed ? `
             <div class="signed-consent-file">
               <strong>${escapeHtml(item.fileName || "consentimiento-firmado.html")}</strong>
               <span>Archivo firmado guardado en la ficha</span>
-              <button class="secondary-button compact-inline-button" type="button" data-open-patient-consent-file="${item.id}">Abrir</button>
-              <button class="secondary-button compact-inline-button" type="button" data-download-patient-consent-file="${item.id}">Descargar</button>
+              <button class="secondary-button compact-inline-button" type="button" data-open-patient-consent-file="${escapeHtml(item.id)}">Abrir</button>
+              <button class="secondary-button compact-inline-button" type="button" data-download-patient-consent-file="${escapeHtml(item.id)}">Descargar</button>
             </div>
           ` : `<p>${escapeHtml(excerptText(item.body || "Consentimiento asignado al paciente."))}</p>`}
         </div>
         <div class="compact-actions">
-          <button class="secondary-button compact-inline-button" type="button" data-review-patient-consent="${item.id}">Revisar</button>
-          <button class="secondary-button compact-inline-button" type="button" data-email-patient-consent="${item.id}">Enviar email</button>
-          <button class="secondary-button compact-inline-button" type="button" data-revoke-patient-consent="${item.id}" ${item.revoked ? "disabled" : ""}>Revocar</button>
-          <button class="danger-button compact-inline-button" type="button" data-delete-patient-consent="${item.id}">Eliminar</button>
+          <button class="secondary-button compact-inline-button" type="button" data-review-patient-consent="${escapeHtml(item.id)}">Revisar</button>
+          <button class="secondary-button compact-inline-button" type="button" data-email-patient-consent="${escapeHtml(item.id)}">Enviar email</button>
+          <button class="secondary-button compact-inline-button" type="button" data-revoke-patient-consent="${escapeHtml(item.id)}" ${!item.signed || item.revoked ? "disabled" : ""}>Revocar</button>
+          <button class="danger-button compact-inline-button" type="button" data-delete-patient-consent="${escapeHtml(item.id)}" ${item.signed || item.revoked ? "disabled" : ""}>Eliminar</button>
         </div>
       </article>
     `).join("")
     : `<article class="compact-item"><span>Sin consentimientos asignados.</span></article>`;
+  if (!recordsReady) $("#patient-consents").textContent = "Consentimientos sin verificar. Espera la sincronización.";
+  if (recordsReady && (legacyRecordWarnings.has("patient-consents") || legacyRecordWarnings.has("consent-templates"))) {
+    showLegacyRecordWarning($("#patient-consents"));
+  }
   $$("[data-open-patient-consent-file]").forEach((button) => {
     button.addEventListener("click", () => openPatientConsentFile(button.dataset.openPatientConsentFile));
   });
@@ -8878,21 +9054,23 @@ function renderPatientDetail() {
           return `
           <article class="compact-item clinical-note-card action-card">
             <div>
-              <strong>${note.date} - ${note.author}${reason ? ` - ${escapeHtml(reason)}` : ""}</strong>
+              <strong>${escapeHtml(note.date)} - ${escapeHtml(note.author)}${reason ? ` - ${escapeHtml(reason)}` : ""}</strong>
               <p>${escapeHtml(excerptText(note.content || "Nota clinica", 260))}</p>
               ${note.attachmentName ? `<span>Adjunto: ${escapeHtml(note.attachmentName)}</span>` : ""}
             </div>
             <div class="compact-actions">
-              <button class="secondary-button compact-inline-button" type="button" data-open-note="${note.id}">Abrir</button>
-              <button class="secondary-button compact-inline-button" type="button" data-edit-note="${note.id}">Editar</button>
-              <button class="danger-button compact-inline-button" type="button" data-delete-note="${note.id}">Borrar</button>
-              ${note.attachmentName ? `<button class="secondary-button compact-inline-button" type="button" data-open-note-file="${note.id}">Abrir archivo</button><button class="secondary-button compact-inline-button" type="button" data-download-note-file="${note.id}">Descargar</button>` : ""}
+              <button class="secondary-button compact-inline-button" type="button" data-open-note="${escapeHtml(note.id)}">Abrir</button>
+              <button class="secondary-button compact-inline-button" type="button" data-edit-note="${escapeHtml(note.id)}">Editar</button>
+              <button class="danger-button compact-inline-button" type="button" data-delete-note="${escapeHtml(note.id)}">Borrar</button>
+              ${note.attachmentName ? `<button class="secondary-button compact-inline-button" type="button" data-open-note-file="${escapeHtml(note.id)}">Abrir archivo</button><button class="secondary-button compact-inline-button" type="button" data-download-note-file="${escapeHtml(note.id)}">Descargar</button>` : ""}
             </div>
           </article>
         `;
         })
         .join("")
     : `<article class="compact-item"><span>Sin notas clinicas todavía.</span></article>`;
+  if (!recordsReady) $("#clinical-notes").textContent = "Historial sin verificar. Espera la sincronización.";
+  if (recordsReady && legacyRecordWarnings.has("clinical-notes")) showLegacyRecordWarning($("#clinical-notes"));
 
   $$("[data-open-note], [data-edit-note], [data-delete-note]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -8902,7 +9080,7 @@ function renderPatientDetail() {
 
   $$("[data-open-note-file]").forEach((button) => {
     button.addEventListener("click", () => {
-      const note = clinicalNotes.find((item) => String(item.id) === String(button.dataset.openNoteFile));
+      const note = clinicalNoteById(button.dataset.openNoteFile);
       if (note?.attachmentData) {
         openDataUrlDocument(note.attachmentData, note.attachmentName || "Archivo clinico");
       }
@@ -8910,7 +9088,7 @@ function renderPatientDetail() {
   });
   $$("[data-download-note-file]").forEach((button) => {
     button.addEventListener("click", () => {
-      const note = clinicalNotes.find((item) => String(item.id) === String(button.dataset.downloadNoteFile));
+      const note = clinicalNoteById(button.dataset.downloadNoteFile);
       if (note?.attachmentData) {
         downloadDataUrlFile(note.attachmentData, note.attachmentName || "archivo-clinico");
       }
@@ -11718,8 +11896,8 @@ function renderCommercialSettings() {
           <details class="item-menu">
             <summary aria-label="Opciones de ${escapeHtml(item.name)}">...</summary>
             <div class="item-menu-popover">
-              <button type="button" data-edit-consent="${item.id}">Editar</button>
-              <button class="danger-menu-action" type="button" data-delete-consent="${item.id}">Eliminar</button>
+              <button type="button" data-edit-consent="${escapeHtml(item.id)}">Editar</button>
+              <button class="danger-menu-action" type="button" data-delete-consent="${escapeHtml(item.id)}">Eliminar</button>
             </div>
           </details>
         </article>
@@ -11757,6 +11935,7 @@ function openConsentTemplateDialog(existing = null) {
   const form = $("#consent-template-form");
   if (!dialog || !form) return;
   form.dataset.editingConsentId = existing?.id || "";
+  form.dataset.version = recordVersions.get("consent-templates") || "";
   form.elements.name.value = existing?.name || "";
   form.elements.body.value = existing?.body || "Autorizo el tratamiento fisioterapeutico y el uso de mis datos segun la politica del centro.";
   $("#consent-template-dialog-title").textContent = existing ? "Editar consentimiento" : "Crear consentimiento";
@@ -11789,11 +11968,10 @@ function deleteConsentTemplate(id) {
   dialog.showModal();
 }
 
-function confirmConsentTemplateDeletion(id) {
+async function confirmConsentTemplateDeletion(id) {
   const template = byId(consentTemplates, id);
   if (!template) return;
-  consentTemplates = consentTemplates.filter((item) => item.id !== id);
-  saveClinicState("consent-templates", consentTemplates);
+  if (!await commitRecords("consent-templates", consentTemplates.filter(item => item.id !== id))) return;
   $("#consent-delete-dialog")?.close();
   renderCommercialSettings();
   renderPatientDetail();
@@ -11853,7 +12031,7 @@ function confirmSessionPackDeletion(id) {
 
 function setupCommercialSettings() {
   $("#new-consent-template")?.addEventListener("click", () => upsertConsentTemplate());
-  $("#consent-template-form")?.addEventListener("submit", (event) => {
+  $("#consent-template-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
     const name = form.elements.name.value.trim();
@@ -11864,16 +12042,20 @@ function setupCommercialSettings() {
       return;
     }
     const editingId = form.dataset.editingConsentId;
+    if (form.dataset.version !== (recordVersions.get("consent-templates") || "")) {
+      setInlineError("#consent-template-error", "Plantilla modificada en otra sesión. Vuelve a abrirla.");
+      return;
+    }
     const next = {
       id: editingId || `consent-${Date.now()}`,
       name,
       body,
       updatedAt: new Date().toISOString()
     };
-    consentTemplates = editingId
+    const templates = editingId
       ? consentTemplates.map((item) => item.id === editingId ? { ...item, ...next } : item)
       : [...consentTemplates, { ...next, createdAt: new Date().toISOString() }];
-    saveClinicState("consent-templates", consentTemplates);
+    if (!await commitRecords("consent-templates", templates)) return;
     $("#consent-template-dialog").close();
     renderCommercialSettings();
     renderPatientDetail();
@@ -11964,12 +12146,20 @@ function setupCommercialSettings() {
 
 function kliniaLocalStorageSnapshot() {
   const data = {};
-  Object.keys(localStorage)
-    .filter((key) => key.startsWith("klinia:") || key.startsWith("clinicaflow:"))
-    .sort()
-    .forEach((key) => {
-      data[key] = localStorage.getItem(key);
-    });
+  if (!isAuthenticated || !isOwner() || (!isDemoClinic() && recordVersions.size !== recordKeys.size)) {
+    throw new Error("No se puede verificar la copia de esta clínica.");
+  }
+  for (const key of clinicScopedCollectionKeys) {
+    const storageKey = "klinia:" + clinicStateKey(key);
+    const value = localStorage.getItem(storageKey);
+    if (!recordKeys.has(key) && value) {
+      data[storageKey] = JSON.stringify(JSON.parse(value), (field, entry) =>
+        /password|token|secret|credential/i.test(field) ? undefined : entry);
+    }
+  }
+  for (const [key, items] of [["clinical-notes", clinicalNotes], ["patient-consents", patientConsents], ["consent-templates", consentTemplates]]) {
+    data["klinia:" + clinicStateKey(key)] = JSON.stringify(items);
+  }
   return {
     product: "Klinia",
     version: "local-backup-v1",
@@ -11994,7 +12184,13 @@ function downloadTextFile(filename, content, mimeType = "application/json") {
 }
 
 function exportClinicBackup() {
-  const snapshot = kliniaLocalStorageSnapshot();
+  let snapshot;
+  try {
+    snapshot = kliniaLocalStorageSnapshot();
+  } catch {
+    showToast("No se ha podido validar la copia de la clínica activa.", "error");
+    return;
+  }
   const safeClinic = slugifyClinicName(snapshot.clinicName || "klinia");
   const date = new Date().toISOString().slice(0, 10);
   downloadTextFile(`klinia-backup-${safeClinic}-${date}.json`, JSON.stringify(snapshot, null, 2));
@@ -12086,6 +12282,11 @@ function renderImportPreview(analysis) {
 
 async function commitImportSnapshot() {
   if (!pendingImportSnapshot || !pendingImportAnalysis) return;
+  if (!isOwner() || !isDemoClinic() || pendingImportSnapshot.activeClinicKey !== activeClinicKey
+      || pendingImportAnalysis.entries.some(([key]) => !key.startsWith("klinia:" + clinicStateKey("")))) {
+    showToast("Restauración bloqueada. Las copias clínicas requieren revisión y recuperación controlada.", "error");
+    return;
+  }
   const entries = pendingImportAnalysis.entries;
   const previousValues = new Map(entries.map(([key]) => [key, localStorage.getItem(key)]));
 
@@ -12664,6 +12865,12 @@ async function hydrateFromApi(options = {}) {
   }
 
   const hydrationClinicKey = activeClinicKey;
+  const recordsAtStart = recordEpoch;
+  const session = recordSession;
+  const syncForSession = (...args) => {
+    if (session !== recordSession || !isAuthenticated) throw new Error("Sesión finalizada");
+    return syncClinicDataCollection(...args);
+  };
   const hydrationClinicId = String(currentClinicAccount()?.backendClinicId || "");
   const practitionerRequestId = options.practitionerRequestId || beginAgendaPractitionerLoad(hydrationClinicKey);
   let coreDataApplied = false;
@@ -12690,7 +12897,7 @@ async function hydrateFromApi(options = {}) {
     let apiPractitioners = apiPractitionersResult.value;
     const activeHydrationAccount = currentClinicAccount();
     const activeHydrationClinicId = String(activeHydrationAccount?.backendClinicId || "");
-    if (activeClinicKey !== hydrationClinicKey || (hydrationClinicId && hydrationClinicId !== activeHydrationClinicId)) {
+    if (recordSession !== session || activeClinicKey !== hydrationClinicKey || (hydrationClinicId && hydrationClinicId !== activeHydrationClinicId)) {
       return false;
     }
 
@@ -12736,7 +12943,7 @@ async function hydrateFromApi(options = {}) {
       apiServices,
       apiAppointments
     }));
-    if (activeClinicKey !== hydrationClinicKey
+    if (recordSession !== session || activeClinicKey !== hydrationClinicKey
       || (hydrationClinicId && hydrationClinicId !== String(currentClinicAccount()?.backendClinicId || ""))
       || !isCurrentAgendaPractitionerRequest(hydrationClinicKey, practitionerRequestId)) {
       return false;
@@ -12771,7 +12978,7 @@ async function hydrateFromApi(options = {}) {
       backendOptionalCollection("/manual-billing-movements"),
       backendOptionalCollection("/attendance-records")
     ]);
-    if (activeClinicKey !== hydrationClinicKey) {
+    if (recordSession !== session || activeClinicKey !== hydrationClinicKey) {
       return coreDataApplied;
     }
     if (!apiManualMovements.length && manualBillingMovements.length) {
@@ -12781,37 +12988,38 @@ async function hydrateFromApi(options = {}) {
     manualBillingMovements = apiManualMovements.map(apiManualBillingMovementToUi);
     attendanceRecords = apiAttendanceRecords.map(apiAttendanceRecordToUi);
 
-    groups = normalizeGroups(await syncClinicDataCollection("groups", groups, [], normalizeGroups));
-    clinicalNotes = await syncClinicDataCollection("clinical-notes", clinicalNotes, [], (value) => Array.isArray(value) ? value : []);
-    groupDropIns = await syncClinicDataCollection("group-dropins", groupDropIns, [], (value) => Array.isArray(value) ? value : []);
-    groupCompletions = await syncClinicDataCollection("group-completions", groupCompletions, [], (value) => Array.isArray(value) ? value : []);
-    groupSessionOverrides = await syncClinicDataCollection("group-session-overrides", groupSessionOverrides, [], normalizeGroupSessionOverrides);
-    sessionPacks = normalizeSessionPacks(await syncClinicDataCollection("session-packs", sessionPacks, [], normalizeSessionPacks));
-    patientPacks = normalizePatientPacks(await syncClinicDataCollection("patient-packs", patientPacks, [], normalizePatientPacks));
-    consentTemplates = await syncClinicDataCollection("consent-templates", consentTemplates, [], (value) => Array.isArray(value) ? value : []);
-    patientConsents = await syncClinicDataCollection("patient-consents", patientConsents, [], (value) => Array.isArray(value) ? value : []);
-    ensurePatientConsentFiles();
+    groups = normalizeGroups(await syncForSession("groups", groups, [], normalizeGroups));
+    if (recordSession !== session) return false;
+    await refreshRecords(recordsAtStart);
+    if (recordSession !== session) return false;
+    groupDropIns = await syncForSession("group-dropins", groupDropIns, [], (value) => Array.isArray(value) ? value : []);
+    groupCompletions = await syncForSession("group-completions", groupCompletions, [], (value) => Array.isArray(value) ? value : []);
+    groupSessionOverrides = await syncForSession("group-session-overrides", groupSessionOverrides, [], normalizeGroupSessionOverrides);
+    sessionPacks = normalizeSessionPacks(await syncForSession("session-packs", sessionPacks, [], normalizeSessionPacks));
+    patientPacks = normalizePatientPacks(await syncForSession("patient-packs", patientPacks, [], normalizePatientPacks));
     const localReminderActions = loadClinicState("reminder-actions", []);
-    const syncedReminderActions = await syncClinicDataCollection("reminder-actions", reminderActions, [], (value) => Array.isArray(value) ? value : []);
+    const syncedReminderActions = await syncForSession("reminder-actions", reminderActions, [], (value) => Array.isArray(value) ? value : []);
     reminderActions = mergeReminderActions(syncedReminderActions, localReminderActions);
     await loadReminderStatusesFromBackend({ persist: false }).catch((error) => {
       console.warn("Klinia reminder statuses load failed", error);
     });
+    if (session !== recordSession) return false;
     if (JSON.stringify(reminderActions) !== JSON.stringify(syncedReminderActions)) {
       await persistReminderActionsState(true, { strict: false });
     }
     reminderSettings = {
       ...defaultReminderSettings(),
-      ...(await syncClinicDataCollection("reminder-settings", reminderSettings, defaultReminderSettings(), (value) => value && typeof value === "object" && !Array.isArray(value) ? value : defaultReminderSettings()))
+      ...(await syncForSession("reminder-settings", reminderSettings, defaultReminderSettings(), (value) => value && typeof value === "object" && !Array.isArray(value) ? value : defaultReminderSettings()))
     };
-    permissionSettings = normalizePermissionSettings(await syncClinicDataCollection("permissions", permissionSettings, defaultPermissionSettings, normalizePermissionSettings));
-    availabilityBlocks = await syncClinicDataCollection("availability-blocks", availabilityBlocks, [], (value) => Array.isArray(value) ? value : []);
-    clinicLogo = await syncClinicDataCollection("clinic-logo", clinicLogo, "", (value) => typeof value === "string" ? value : "");
+    permissionSettings = normalizePermissionSettings(await syncForSession("permissions", permissionSettings, defaultPermissionSettings, normalizePermissionSettings));
+    availabilityBlocks = await syncForSession("availability-blocks", availabilityBlocks, [], (value) => Array.isArray(value) ? value : []);
+    clinicLogo = await syncForSession("clinic-logo", clinicLogo, "", (value) => typeof value === "string" ? value : "");
     syncPatientPackUsageFromAppointments({ persist: true });
     syncReminderLinksFromAppointments({ persist: true });
-    selectedPatientId = patients.some((patient) => String(patient.id) === String(selectedPatientId))
-      ? selectedPatientId
-      : patients[0]?.id || null;
+    if (!byId(patients, selectedPatientId)) {
+      closePatientProfile();
+      selectedPatientId = null;
+    }
     saveClinicState("patients", patients);
     saveClinicState("practitioners", practitioners);
     saveClinicState("rooms", rooms);
@@ -12846,7 +13054,8 @@ async function hydrateFromApi(options = {}) {
     }
     return true;
   } catch (error) {
-    console.warn("Klinia backend data unavailable, keeping local cache.", error);
+    if (session !== recordSession || !isAuthenticated) return false;
+    console.warn("Klinia backend data unavailable, keeping local cache.");
     if (!practitionerDataApplied) {
       setAgendaPractitionerLoadState("error", hydrationClinicKey, practitionerRequestId);
     }
@@ -13124,6 +13333,7 @@ function renderSession() {
 }
 
 function applyLoginState() {
+  if (!isAuthenticated) resetRecordSession();
   document.body.classList.toggle("login-mode", !isAuthenticated);
 }
 
@@ -14223,6 +14433,12 @@ function setupLogin() {
 
   $("#logout-button").addEventListener("click", () => {
     stopBackendAutoSync();
+    if (backendDataEnabled()) {
+      const account = currentClinicAccount();
+      backendRequest("/auth/logout", {method:"POST"}).catch(() => {});
+      account.backendToken = "";
+      saveClinicAccounts();
+    }
     isAuthenticated = false;
     saveState("authenticated", false);
     saveState("authenticated-at", 0);
@@ -14734,7 +14950,7 @@ function setupDialog() {
       }
       if (fieldName === "patient" && form.elements.patientSearch) {
         const selectedPatient = byId(patients, form.elements.patient.value);
-        form.elements.patientSearch.value = selectedPatient?.name || "";
+      form.elements.patientSearch.value = selectedPatient ? patientSuggestionLabel(selectedPatient) : "";
         updateAppointmentPatientCreateHint(form);
       }
       updateAppointmentOutsideHoursWarning(form);
@@ -15410,14 +15626,7 @@ function setupPatientDialog() {
     const existingPatient = byId(patients, form.dataset.editingPatientId);
     const duplicatePatient = patientDuplicateFor(form, form.dataset.editingPatientId);
     if (duplicatePatient) {
-      const status = $("#patient-save-status");
-      if (status) {
-        status.textContent = `Ya existe una ficha para ${duplicatePatient.name}. Se abre la ficha existente.`;
-        status.classList.add("error");
-      }
-      resetPatientForm(form);
-      dialog.close();
-      openPatientProfile(duplicatePatient.id);
+      setInlineError("#patient-form-error", "Coincidencia de nombre o documento. Verifica la identidad en Pacientes. No se ha cambiado de ficha.");
       return;
     }
     const dniFile = form.elements.dniFile?.files?.[0];
@@ -16862,7 +17071,7 @@ function consentBodyForPatient(template, patient, city = "", signatureDate = tod
 }
 
 function patientConsentById(id) {
-  return patientConsents.find((item) => item.id === id);
+  return patientConsents.find(item => item.id === id && samePatient(item.patientId));
 }
 
 function safeDocumentFileName(value) {
@@ -16911,7 +17120,7 @@ function buildPatientConsentFile(consent, patient = null) {
   <section class="document">${escapeHtml(consent?.body || "")}</section>
   <section class="signature">
     <h2>${escapeHtml(signerHeading)}</h2>
-    ${consent?.signatureData ? `<img src="${consent.signatureData}" alt="${escapeHtml(signerHeading)}">` : `<p class="muted">Sin firma registrada.</p>`}
+    ${consent?.signatureData ? `<img src="${escapeHtml(consent.signatureData)}" alt="${escapeHtml(signerHeading)}">` : `<p class="muted">Sin firma registrada.</p>`}
   </section>
   <section class="revocation">
     <h2>Revocacion de consentimiento</h2>
@@ -16936,17 +17145,6 @@ function ensurePatientConsentFile(consent) {
   return { ...consent, ...buildPatientConsentFile(consent, patient) };
 }
 
-function ensurePatientConsentFiles() {
-  let changed = false;
-  patientConsents = patientConsents.map((consent) => {
-    const next = ensurePatientConsentFile(consent);
-    if (next !== consent) changed = true;
-    return next;
-  });
-  if (changed) {
-    saveClinicState("patient-consents", patientConsents);
-  }
-}
 
 function openPatientConsentFile(consentId) {
   const consent = ensurePatientConsentFile(patientConsentById(consentId));
@@ -16969,31 +17167,25 @@ async function revokePatientConsent(consentId) {
     confirmLabel: "Revocar",
     variant: "danger"
   });
-  if (!confirmed) return;
-  patientConsents = patientConsents.map((item) => {
-    if (item.id !== consent.id) return item;
-    const patient = byId(patients, item.patientId);
-    const revoked = { ...item, revoked: true, revokedAt: new Date().toISOString(), revokedBy: currentSessionName(), updatedAt: new Date().toISOString() };
-    return { ...revoked, ...buildPatientConsentFile(revoked, patient) };
-  });
-  saveClinicState("patient-consents", patientConsents);
+  if (!confirmed || patientConsentById(consentId) !== consent || !consent.signed) return;
+  const revoked = { ...consent, revoked: true, revokedAt: new Date().toISOString(), revokedBy: currentSessionName(), updatedAt: new Date().toISOString() };
+  if (!await commitRecords("patient-consents", patientConsents.map(item => item === consent ? revoked : item))) return;
   renderPatientDetail();
   showToast("Consentimiento revocado.");
 }
 
 async function deletePatientConsent(consentId) {
   const consent = patientConsentById(consentId);
-  if (!consent) return;
+  if (!consent || consent.signed || consent.revoked) return;
   const confirmed = await showConfirm({
     title: "Eliminar consentimiento",
     message: `Eliminar el consentimiento "${consent.templateName || "Consentimiento"}" de la ficha?`,
-    detail: "Esta accion borra el registro firmado de este navegador. Para anulaciones legales, usa Revocar.",
+    detail: "Solo se eliminará el borrador sin firmar.",
     confirmLabel: "Eliminar",
     variant: "danger"
   });
-  if (!confirmed) return;
-  patientConsents = patientConsents.filter((item) => item.id !== consent.id);
-  saveClinicState("patient-consents", patientConsents);
+  if (!confirmed || patientConsentById(consentId) !== consent) return;
+  if (!await commitRecords("patient-consents", patientConsents.filter(item => item !== consent))) return;
   renderPatientDetail();
   showToast("Consentimiento eliminado.");
 }
@@ -17036,6 +17228,7 @@ function clearPatientConsentCanvas() {
   const drawing = patientConsentCanvasContext();
   if (!drawing) return;
   drawing.context.clearRect(0, 0, drawing.canvas.width, drawing.canvas.height);
+  drawing.canvas.dataset.generation = crypto.randomUUID();
   drawing.canvas.dataset.hasSignature = "";
   clearFormError("#patient-consent-error");
 }
@@ -17046,7 +17239,9 @@ function loadPatientConsentSignature(signatureData = "") {
   clearPatientConsentCanvas();
   if (!signatureData) return;
   const image = new Image();
+  const generation = drawing.canvas.dataset.generation;
   image.addEventListener("load", () => {
+    if (generation !== drawing.canvas.dataset.generation) return;
     drawing.context.drawImage(image, 0, 0, drawing.canvas.width, drawing.canvas.height);
     drawing.canvas.dataset.hasSignature = "true";
   });
@@ -17254,7 +17449,7 @@ function renderPatientConsentDialogData(patient) {
 function hydratePatientConsentBody() {
   const form = $("#patient-consent-form");
   const patient = byId(patients, selectedPatientId);
-  if (!form || !patient || form.dataset.editingConsentId) return;
+  if (!form || !patient || form.dataset.editingConsentId || form.dataset.edited) return;
   const template = byId(consentTemplates, form.elements.template.value);
   form.elements.body.value = template ? consentBodyForPatient(template, patient, form.elements.city.value.trim(), form.elements.signatureDate.value) : "";
 }
@@ -17265,8 +17460,16 @@ function openPatientConsentDialog(consentId = "") {
   const patient = byId(patients, selectedPatientId);
   if (!dialog || !form || !patient) return;
   const existing = consentId ? patientConsentById(consentId) : null;
+  if (consentId && !existing) return;
+  form.dataset.patient = patient.id;
+  form.dataset.version = recordVersions.get("patient-consents") || "";
+  form.elements.pdf.value = "";
+  form.elements.pdf.disabled = Boolean(existing?.signed || existing?.revoked);
+  $("#save-consent-draft").disabled = form.elements.pdf.disabled;
   const selectedTemplateId = existing?.templateId || consentTemplates[0]?.id || "";
   form.dataset.editingConsentId = existing?.id || "";
+  form.dataset.edited = "";
+  $("#patient-consent-signature-canvas").style.pointerEvents = existing?.signed || existing?.revoked ? "none" : "";
   fillPatientConsentTemplateOptions(form.elements.template, selectedTemplateId, existing);
   const lockedConsent = Boolean(existing?.signed || existing?.revoked);
   form.elements.template.disabled = Boolean(existing);
@@ -17296,8 +17499,20 @@ function openPatientConsentDialog(consentId = "") {
 }
 
 function setupPatientConsentsAndPacks() {
+  $("#patient-consent-form textarea").addEventListener("input", event => {
+    event.target.form.dataset.edited = "true";
+    clearPatientConsentCanvas();
+  });
+  $("#patient-consent-form").addEventListener("change", event => {
+    if (event.target.name !== "body") clearPatientConsentCanvas();
+  });
   setupPatientConsentSignatureCanvas();
-  $("#patient-consent-form")?.addEventListener("submit", (event) => {
+  $("#patient-consents").addEventListener("click", event => {
+    const id = event.target.closest("[data-download-consent-pdf]")?.dataset.downloadConsentPdf;
+    const consent = id && patientConsentById(id);
+    if (consent?.attachmentData) downloadDataUrlFile(consent.attachmentData, consent.attachmentName);
+  });
+  $("#patient-consent-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
     const patient = byId(patients, selectedPatientId);
@@ -17305,8 +17520,11 @@ function setupPatientConsentsAndPacks() {
     const template = byId(consentTemplates, form.elements.template.value) || (existing ? { id: existing.templateId, name: existing.templateName, body: existing.templateBody || existing.body || "" } : null);
     const drawing = patientConsentCanvasContext();
     const error = $("#patient-consent-error");
-    if (existing?.revoked) {
-      error.textContent = "Este consentimiento esta revocado y no se puede modificar.";
+    const signing = event.submitter?.id !== "save-consent-draft";
+    if (!samePatient(form.dataset.patient) || existing?.signed || existing?.revoked
+        || (form.dataset.editingConsentId && !existing)
+        || form.dataset.version !== (recordVersions.get("patient-consents") || "")) {
+      error.textContent = "Documento bloqueado o cambiado. Vuelve a abrirlo antes de editar.";
       error.classList.add("visible");
       return;
     }
@@ -17315,7 +17533,7 @@ function setupPatientConsentsAndPacks() {
       error.classList.add("visible");
       return;
     }
-    if (!drawing?.canvas.dataset.hasSignature) {
+    if (signing && !drawing?.canvas.dataset.hasSignature) {
       error.textContent = "Firma el consentimiento antes de guardarlo.";
       error.classList.add("visible");
       return;
@@ -17337,7 +17555,7 @@ function setupPatientConsentsAndPacks() {
     const signer = consentSignerData(form, patient);
     const nextBase = {
       ...(existing || {}),
-      id: existing?.id || `patient-consent-${Date.now()}`,
+      id: existing?.id || crypto.randomUUID(),
       patientId: patient.id,
       templateId: template.id,
       templateName: template.name || existing?.templateName || "Consentimiento",
@@ -17347,15 +17565,15 @@ function setupPatientConsentsAndPacks() {
       signatureDate,
       signatureDateLabel: formatConsentDate(signatureDate),
       createdAt: existing?.createdAt || new Date().toLocaleString("es-ES"),
-      signed: true,
-      signedAt: existing?.signedAt || now,
+      signed: signing,
+      signedAt: signing ? now : null,
       updatedAt: now,
       signerType: signer.signerType,
       representativeId: signer.representativeId,
       signerName: signer.signerName,
       signerRelationship: signer.signerRelationship,
       signerDocumentId: signer.signerDocumentId || "",
-      signatureData: drawing.canvas.toDataURL("image/png"),
+      signatureData: signing ? drawing.canvas.toDataURL("image/png") : "",
       fiscalData: {
         name: patient.name,
         dni: patient.dni || "",
@@ -17364,11 +17582,18 @@ function setupPatientConsentsAndPacks() {
         address: patientLocationLine(patient)
       }
     };
-    const next = { ...nextBase, ...buildPatientConsentFile(nextBase, patient) };
-    patientConsents = existing
-      ? patientConsents.map((item) => item.id === existing.id ? next : item)
+    const pdf = form.elements.pdf.files[0];
+    const epoch = recordEpoch;
+    if (pdf) {
+      nextBase.attachmentData = await clinicalAttachment(pdf, true);
+      nextBase.attachmentName = pdf.name;
+      if (!nextBase.attachmentData || epoch !== recordEpoch || !samePatient(patient.id)) return;
+    }
+    const next = signing ? { ...nextBase, ...buildPatientConsentFile(nextBase, patient) } : nextBase;
+    const updated = existing
+      ? patientConsents.map(item => item === existing ? next : item)
       : [...patientConsents, next];
-    saveClinicState("patient-consents", patientConsents);
+    if (!await commitRecords("patient-consents", updated) || !samePatient(patient.id)) return;
     $("#patient-consent-dialog").close();
     clearPatientConsentCanvas();
     renderPatientDetail();
@@ -17376,6 +17601,7 @@ function setupPatientConsentsAndPacks() {
 
   $("#patient-consent-form select[name='template']")?.addEventListener("change", (event) => {
     const form = $("#patient-consent-form");
+    form.dataset.edited = "";
     const existing = form?.dataset.editingConsentId ? patientConsentById(form.dataset.editingConsentId) : null;
     hydratePatientConsentBody();
     renderPatientConsentTemplateList(event.target.value, Boolean(existing), existing);
@@ -17719,7 +17945,9 @@ async function applyClinicalTemplateToTextarea(textarea, template) {
     textarea.focus();
     return;
   }
+  const patient = selectedPatientId;
   const option = await showTemplateInsertChoice();
+  if (!samePatient(patient)) return;
   if (option === "replace") {
     textarea.value = template.content;
   } else if (option === "append") {
@@ -17736,7 +17964,7 @@ async function handleClinicalTemplateSelection(select, textarea) {
 }
 
 function clinicalNoteById(noteId) {
-  return clinicalNotes.find((note) => String(note.id) === String(noteId));
+  return clinicalNotes.find(note => String(note.id) === String(noteId) && samePatient(note.patientId));
 }
 
 function renderClinicalNoteAttachmentPanel(note) {
@@ -17766,6 +17994,7 @@ function openClinicalNoteDialog(noteId) {
   const form = $("#clinical-note-dialog-form");
   if (!note || !form) return;
   selectedClinicalNoteId = note.id;
+  form.dataset.version = recordVersions.get("clinical-notes") || "";
   form.reset();
   form.elements.date.value = note.date || todayIso();
   form.elements.reason.value = note.reason || note.diagnosis || "";
@@ -17780,21 +18009,36 @@ function openClinicalNoteDialog(noteId) {
 }
 
 async function deleteClinicalNoteById(noteId) {
-  const previousNotes = clinicalNotes.slice();
-  clinicalNotes = clinicalNotes.filter((note) => String(note.id) !== String(noteId));
-  try {
-    await persistClinicalNotesState();
-  } catch {
-    clinicalNotes = previousNotes;
-    renderPatientDetail();
+  const note = clinicalNoteById(noteId);
+  if (!note || $("#clinical-note-dialog-form").dataset.version !== (recordVersions.get("clinical-notes") || "")) {
+    showToast("La ficha ha cambiado. Vuelve a abrirla.", "error");
     return;
   }
+  if (!await commitRecords("clinical-notes", clinicalNotes.filter(item => item !== note))) return;
   selectedClinicalNoteId = null;
   $("#clinical-note-dialog")?.close();
   renderPatientDetail();
 }
 
+function showLegacyRecordWarning(container) {
+  const warning = document.createElement("p");
+  warning.setAttribute("role", "status");
+  warning.textContent = "Este navegador contiene registros anteriores de la clínica que difieren del servidor. No borres sus datos. Solicita una revisión antes de recuperarlos.";
+  container.prepend(warning);
+}
+
 function setupPatientDetail() {
+  $("#clinical-note-form").addEventListener("input", event => {
+    const form = event.currentTarget;
+    if (!samePatient(form.dataset.patient)) return;
+    noteDrafts.set(form.dataset.patient, { reason: form.elements.reason.value, content: form.elements.content.value });
+  });
+  window.addEventListener("beforeunload", event => {
+    if (recordSaving || [...noteDrafts.values()].some(draft => draft.reason || draft.content)) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+  });
   populateClinicalTemplateSelectors();
   $("#clinical-note-template-select")?.addEventListener("change", (event) => {
     handleClinicalTemplateSelection(event.currentTarget, $("#clinical-note-form")?.elements?.content);
@@ -17827,27 +18071,28 @@ function setupPatientDetail() {
     }
     const attachment = form.elements.attachment?.files?.[0];
 
-    const previousNotes = clinicalNotes.slice();
-    clinicalNotes = [
+    const patientId = selectedPatientId;
+    const epoch = recordEpoch;
+    const attachmentData = await clinicalAttachment(attachment);
+    if (attachmentData === null || epoch !== recordEpoch || !samePatient(patientId)) return;
+    const updated = [
       {
-        id: Date.now(),
-        patientId: selectedPatientId,
+        id: crypto.randomUUID(),
+        patientId,
         date: new Date().toISOString().slice(0, 10),
         author: currentSessionName(),
         reason: form.elements.reason?.value.trim() || "",
         attachmentName: attachment?.name || "",
-        attachmentData: attachment ? await readFileAsDataUrl(attachment).catch(() => "") : "",
+        attachmentData,
         content
       },
       ...clinicalNotes
     ];
-    try {
-      await persistClinicalNotesState();
-    } catch {
-      clinicalNotes = previousNotes;
-      return;
+    if (!await commitRecords("clinical-notes", updated)) return;
+    if (noteDrafts.get(String(patientId))?.content.trim() === content) {
+      noteDrafts.delete(String(patientId));
+      if (samePatient(patientId)) form.reset();
     }
-    form.reset();
     renderPatientDetail();
   });
 
@@ -17863,13 +18108,17 @@ function setupPatientDetail() {
       return;
     }
     const attachment = form.elements.attachment?.files?.[0];
+    const epoch = recordEpoch;
     const nextAttachmentData = attachment
-      ? await readFileAsDataUrl(attachment).catch(() => "")
-      : form.elements.removeAttachment.checked
-        ? ""
-        : note.attachmentData || "";
-    const previousNotes = clinicalNotes.slice();
-    clinicalNotes = clinicalNotes.map((item) => String(item.id) === String(note.id)
+      ? await clinicalAttachment(attachment)
+      : form.elements.removeAttachment.checked ? "" : note.attachmentData || "";
+    if (nextAttachmentData === null || epoch !== recordEpoch || clinicalNoteById(selectedClinicalNoteId) !== note
+        || form.dataset.version !== (recordVersions.get("clinical-notes") || "")) {
+      $("#clinical-note-dialog-error").textContent = "No se guardó. Comprueba el archivo y la versión de la ficha.";
+      $("#clinical-note-dialog-error").classList.add("visible");
+      return;
+    }
+    const updated = clinicalNotes.map((item) => item === note
       ? {
           ...item,
           date: form.elements.date.value || note.date || todayIso(),
@@ -17882,14 +18131,7 @@ function setupPatientDetail() {
         }
       : item
     );
-    try {
-      await persistClinicalNotesState({ toast: false });
-    } catch (error) {
-      clinicalNotes = previousNotes;
-      $("#clinical-note-dialog-error").textContent = error.message;
-      $("#clinical-note-dialog-error").classList.add("visible");
-      return;
-    }
+    if (!await commitRecords("clinical-notes", updated)) return;
     $("#clinical-note-dialog").close();
     renderPatientDetail();
   });

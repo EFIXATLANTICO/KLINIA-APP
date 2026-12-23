@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import html
 import hmac
@@ -152,6 +153,8 @@ app.add_middleware(
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
+    if "authorization" in request.headers or request.url.path.startswith("/auth/"):
+        response.headers["Cache-Control"] = "private, no-store"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -1405,12 +1408,16 @@ def validate_clinic_data_payload(key: str, data_json: str) -> str:
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=422, detail="Invalid clinic data JSON") from exc
     max_payload_bytes = 4_000_000 if key == "clinic-logo" else 2_000_000
+    if key in RECORD_KEYS:
+        max_payload_bytes = 32_000_000
     if len(value.encode("utf-8")) > max_payload_bytes:
         raise HTTPException(status_code=413, detail="Clinic data payload is too large")
     return value
 
 
 def ensure_clinic_data_write_allowed(user: User, key: str) -> None:
+    if key == "permissions" and user.role != UserRole.owner:
+        raise HTTPException(403, "Insufficient permissions")
     if user.role in {UserRole.owner, UserRole.staff, UserRole.support}:
         return
     if user.role == UserRole.practitioner and key in PRACTITIONER_WRITABLE_CLINIC_DATA_KEYS:
@@ -3597,6 +3604,107 @@ def upsert_reminder_status(
     db.refresh(item)
     return item
 
+RECORD_KEYS = {"clinical-notes", "patient-consents", "consent-templates"}
+
+
+def patient_section_allowed(db: Session, user: User) -> bool:
+    if not user.clinic_id:
+        return False
+    if user.role == UserRole.owner:
+        return True
+    if user.role not in (UserRole.staff, UserRole.practitioner):
+        return False
+    worker = user.practitioner
+    if worker and (not worker.active or worker.clinic_id != user.clinic_id):
+        return False
+    if not worker and user.role == UserRole.practitioner:
+        return False
+    permissions = db.scalar(select(ClinicDataBlob.data_json).where(
+        ClinicDataBlob.clinic_id == user.clinic_id, ClinicDataBlob.key == "permissions"))
+    try:
+        policy = json.loads(permissions) if permissions is not None else {}
+        default = ["pacientes"]
+        if user.role == UserRole.staff:
+            default = policy.get("staff", default)
+        allowed = policy.get("practitioners", {}).get(worker.id, default) if worker else default
+        return isinstance(allowed, list) and "pacientes" in allowed
+    except (ValueError, AttributeError):
+        return False
+
+
+def require_patient_section(db: Session, user: User) -> None:
+    if not patient_section_allowed(db, user):
+        raise HTTPException(403, "Insufficient permissions")
+
+
+def record_revision(data: str) -> str:
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def record_index(data: str) -> dict:
+    items = json.loads(data)
+    if not isinstance(items, list):
+        raise HTTPException(422, "Invalid collection")
+    result = {}
+    for item in items:
+        identifier = item.get("id") if isinstance(item, dict) else None
+        if type(identifier) not in (str, int) or not identifier or str(identifier) in result:
+            raise HTTPException(409, "Missing or ambiguous record")
+        result[str(identifier)] = item
+    return result
+
+
+def validate_record_change(db, clinic_id, key, before, after):
+    old, new = record_index(before), record_index(after)
+    changed = [i for i in old.keys() | new.keys() if old.get(i) != new.get(i)]
+    if len(changed) != 1:
+        raise HTTPException(409, "Expected one record change")
+    identifier = changed[0]
+    previous, current = old.get(identifier), new.get(identifier)
+    action = "create" if not previous else "delete" if not current else "edit"
+    if key != "consent-templates":
+        patient_id = (current or previous).get("patientId")
+        if not isinstance(patient_id, str) or (previous and previous.get("patientId") != patient_id):
+            raise HTTPException(409, "Patient mismatch")
+        if not db.scalar(select(Patient.id).where(Patient.id == patient_id, Patient.clinic_id == clinic_id)):
+            raise HTTPException(404, "Patient not found")
+    if current and (current.get("attachmentName") or current.get("attachmentData")):
+        content = current.get("attachmentData")
+        if not isinstance(content, str) or not content or not isinstance(current.get("attachmentName"), str):
+            raise HTTPException(422, "Missing attachment")
+        if key == "patient-consents" or current["attachmentName"].lower().endswith(".pdf"):
+            try:
+                prefix, encoded = content.split(",", 1)
+                raw = base64.b64decode(encoded, validate=True)
+                if prefix != "data:application/pdf;base64" or not raw.startswith(b"%PDF-") or len(raw) > 5_000_000:
+                    raise ValueError()
+            except ValueError:
+                raise HTTPException(422, "Invalid PDF") from None
+    if key == "patient-consents":
+        if previous and (previous.get("signed") or previous.get("revoked")):
+            allowed = {"revoked", "revokedAt", "revokedBy", "updatedAt"}
+            if (not current or previous.get("revoked") or current.get("revoked") is not True
+                    or not current.get("revokedAt") or not current.get("revokedBy")
+                    or any(previous.get(k) != current.get(k) for k in (previous.keys() | current.keys()) - allowed)):
+                raise HTTPException(409, "Signed consent is immutable")
+            action = "revoke"
+        elif current:
+            if current.get("revoked") or not current.get("body"):
+                raise HTTPException(422, "Invalid consent")
+            if current.get("signed"):
+                if not all(isinstance(current.get(k), str) and current[k] for k in ("signatureData", "signedAt", "fileData")):
+                    raise HTTPException(422, "Incomplete signature")
+                if not current["signatureData"].startswith("data:image/png;base64,") or not current["fileData"].startswith("data:text/html;charset=utf-8,"):
+                    raise HTTPException(422, "Invalid signature format")
+                action = "sign"
+            if current.get("representativeId") and not db.scalar(select(LegalRepresentative.id).where(
+                    LegalRepresentative.id == current["representativeId"],
+                    LegalRepresentative.patient_id == patient_id, LegalRepresentative.clinic_id == clinic_id,
+                    LegalRepresentative.is_active.is_(True), LegalRepresentative.can_sign_consents.is_(True))):
+                raise HTTPException(409, "Representative mismatch")
+    return action, identifier
+
+
 @app.get("/clinic-data/{key}", response_model=ClinicDataBlobOut)
 def get_clinic_data_blob(
     key: str,
@@ -3604,10 +3712,12 @@ def get_clinic_data_blob(
     db: Session = Depends(get_db),
 ) -> ClinicDataBlobOut:
     default_value = clinic_data_default(key)
+    if key in RECORD_KEYS:
+        require_patient_section(db, user)
     blob = db.scalar(select(ClinicDataBlob).where(ClinicDataBlob.clinic_id == user.clinic_id, ClinicDataBlob.key == key))
-    if not blob:
-        return ClinicDataBlobOut(key=key, data_json=default_value, updated_at=None)
-    return ClinicDataBlobOut(key=blob.key, data_json=blob.data_json or default_value, updated_at=blob.updated_at)
+    value = blob.data_json if blob else default_value
+    return ClinicDataBlobOut(key=key, data_json=value, updated_at=blob.updated_at if blob else None,
+                             revision=record_revision(value) if key in RECORD_KEYS else None)
 
 
 @app.put("/clinic-data/{key}", response_model=ClinicDataBlobOut)
@@ -3620,7 +3730,17 @@ def put_clinic_data_blob(
 ) -> ClinicDataBlobOut:
     ensure_clinic_data_write_allowed(user, key)
     data_json = validate_clinic_data_payload(key, payload.data_json)
+    if key in RECORD_KEYS:
+        # Serialize first insert as well as updates; compare only after acquiring the lock.
+        db.execute(select(Clinic.id).where(Clinic.id == user.clinic_id).with_for_update())
+        require_patient_section(db, user)
     blob = db.scalar(select(ClinicDataBlob).where(ClinicDataBlob.clinic_id == user.clinic_id, ClinicDataBlob.key == key))
+    if key in RECORD_KEYS:
+        before = blob.data_json if blob else clinic_data_default(key)
+        if payload.expected_revision != record_revision(before):
+            raise HTTPException(409, "Stale collection")
+        action, identifier = validate_record_change(db, user.clinic_id, key, before, data_json)
+        audit_action(db, user, action, key, hashlib.sha256(identifier.encode()).hexdigest()[:32], request=request)
     if not blob:
         blob = ClinicDataBlob(clinic_id=user.clinic_id, key=key, data_json=data_json)
         db.add(blob)
@@ -3629,6 +3749,8 @@ def put_clinic_data_blob(
     db.flush()
     audit_action(db, user, "update-clinic-data", "clinic-data", key, {"key": key}, request=request)
     db.commit()
+    if key in RECORD_KEYS:
+        return ClinicDataBlobOut(key=key, data_json=data_json, revision=record_revision(data_json))
     db.refresh(blob)
     return ClinicDataBlobOut(key=blob.key, data_json=blob.data_json, updated_at=blob.updated_at)
 
@@ -3802,11 +3924,16 @@ def delete_clinical_template(
 
 @app.get("/patients", response_model=list[PatientOut])
 def list_patients(user: User = Depends(current_subscribed_user), db: Session = Depends(get_db)) -> list[Patient]:
+    if not patient_section_allowed(db, user):
+        # Agenda only needs a display label and a stable reference.
+        return [Patient(id=identifier, name=name, status=patient_status) for identifier, name, patient_status in db.execute(
+            select(Patient.id, Patient.name, Patient.status).where(Patient.clinic_id == user.clinic_id).order_by(Patient.name))]
     return list(db.scalars(select(Patient).where(Patient.clinic_id == user.clinic_id).order_by(Patient.name)))
 
 
 @app.post("/patients", response_model=PatientOut, status_code=status.HTTP_201_CREATED)
 def create_patient(payload: PatientCreate, user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff)), db: Session = Depends(get_db)) -> Patient:
+    require_patient_section(db, user)
     patient = Patient(clinic_id=user.clinic_id, **payload.model_dump())
     db.add(patient)
     db.flush()
@@ -3818,6 +3945,7 @@ def create_patient(payload: PatientCreate, user: User = Depends(require_subscrib
 
 @app.patch("/patients/{patient_id}", response_model=PatientOut)
 def update_patient(patient_id: str, payload: PatientUpdate, user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff)), db: Session = Depends(get_db)) -> Patient:
+    require_patient_section(db, user)
     patient = clinic_item_or_404(db, Patient, patient_id, user.clinic_id)
     apply_update(patient, payload)
     audit_action(db, user, "update-patient", "patient", patient.id, {"fields": sorted(payload.model_dump(exclude_unset=True).keys())})
@@ -3828,7 +3956,13 @@ def update_patient(patient_id: str, payload: PatientUpdate, user: User = Depends
 
 @app.delete("/patients/{patient_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_patient(patient_id: str, user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff)), db: Session = Depends(get_db)) -> None:
+    require_patient_section(db, user)
+    db.execute(select(Clinic.id).where(Clinic.id == user.clinic_id).with_for_update())
     patient = clinic_item_or_404(db, Patient, patient_id, user.clinic_id)
+    for data in db.scalars(select(ClinicDataBlob.data_json).where(
+            ClinicDataBlob.clinic_id == user.clinic_id, ClinicDataBlob.key.in_(["clinical-notes", "patient-consents"]))):
+        if any(item.get("patientId") == patient_id for item in record_index(data).values()):
+            raise HTTPException(409, "Patient has clinical records")
     audit_action(db, user, "delete-patient", "patient", patient.id)
     db.delete(patient)
     db.commit()
@@ -3884,6 +4018,8 @@ def list_clinic_legal_representatives(
     user: User = Depends(current_subscribed_user),
     db: Session = Depends(get_db),
 ) -> list[LegalRepresentative]:
+    if not patient_section_allowed(db, user):
+        return []
     return list(
         db.scalars(
             select(LegalRepresentative)
@@ -3904,6 +4040,7 @@ def list_legal_representatives(
     user: User = Depends(current_subscribed_user),
     db: Session = Depends(get_db),
 ) -> list[LegalRepresentative]:
+    require_patient_section(db, user)
     clinic_item_or_404(db, Patient, patient_id, user.clinic_id)
     return list(
         db.scalars(
@@ -4001,6 +4138,7 @@ def list_legal_representative_documents(
     user: User = Depends(current_subscribed_user),
     db: Session = Depends(get_db),
 ) -> list[LegalRepresentativeDocument]:
+    require_patient_section(db, user)
     representative = legal_representative_or_404(db, representative_id, user.clinic_id)
     return list(
         db.scalars(

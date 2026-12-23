@@ -172,9 +172,11 @@ class ClinicSettingsUpdate(BaseModel):
 
 class ClinicDataBlobIn(BaseModel):
     data_json: str = "null"
+    expected_revision: str | None = None
 
 
 class ClinicDataBlobOut(BaseModel):
+    revision: str | None = None
     key: str
     data_json: str = "null"
     updated_at: datetime | None = None
