@@ -6772,10 +6772,19 @@ function normalizePatientSearchName(value) {
     .replace(/\s+/g, " ");
 }
 
-function findPatientByExactName(value) {
+function matchingPatients(value) {
   const normalized = normalizePatientSearchName(value);
-  if (!normalized) return null;
-  return patients.find((patient) => normalizePatientSearchName(patient.name) === normalized) || null;
+  return normalized ? patients.filter(patient => normalizePatientSearchName(patient.name) === normalized) : [];
+}
+
+function patientSuggestionLabel(patient) {
+  return matchingPatients(patient.name).length > 1
+    ? patient.name + " · ficha " + String(patient.id).slice(-8) : patient.name;
+}
+
+function resolvePatientSuggestion(value) {
+  if (!value.includes(" · ficha ")) return matchingPatients(value);
+  return patients.filter(patient => patientSuggestionLabel(patient) === value);
 }
 
 function similarPatientsByName(value) {
@@ -6794,7 +6803,7 @@ function renderAppointmentPatientSuggestions(form = $("#appointment-form")) {
   const datalist = $("#appointment-patient-suggestions");
   if (!form || !datalist) return;
   datalist.innerHTML = patients
-    .map((patient) => `<option value="${escapeHtml(patient.name || "")}">${escapeHtml(patient.phone || patient.email || "")}</option>`)
+    .map((patient) => `<option value="${escapeHtml(patientSuggestionLabel(patient))}">${escapeHtml(patient.phone || patient.email || "")}</option>`)
     .join("");
   updateAppointmentPatientCreateHint(form);
 }
@@ -6821,7 +6830,15 @@ function updateAppointmentPatientCreateHint(form = $("#appointment-form")) {
     updateAppointmentPackOptions(form);
     return;
   }
-  const exact = findPatientByExactName(value);
+  const matches = resolvePatientSuggestion(value);
+  if (matches.length > 1 || (!matches.length && value.includes(" · ficha "))) {
+    form.elements.patient.value = "";
+    populateAppointmentRepresentativeOptions(form, "");
+    updateAppointmentPackOptions(form);
+    hint.textContent = "Selecciona la ficha exacta y verifica la identidad antes de continuar.";
+    return;
+  }
+  const [exact] = matches;
   if (exact) {
     hint.textContent = `Paciente existente: ${exact.name}. Se usará esta ficha.`;
     hint.classList.remove("appointment-patient-create-ready");
@@ -6868,7 +6885,11 @@ async function resolveAppointmentFormPatient(form = $("#appointment-form")) {
   if (typedName.length < 3) {
     throw new Error("Escribe al menos 3 caracteres para crear o buscar un paciente.");
   }
-  const existing = findPatientByExactName(typedName);
+  const matches = resolvePatientSuggestion(typedName);
+  if (matches.length > 1 || (!matches.length && typedName.includes(" · ficha "))) {
+    throw new Error("Paciente ambiguo. Selecciona la ficha exacta de la lista.");
+  }
+  const [existing] = matches;
   if (existing) {
     form.elements.patient.value = existing.id;
     return existing.id;
@@ -14803,7 +14824,7 @@ function setupDialog() {
       }
       if (fieldName === "patient" && form.elements.patientSearch) {
         const selectedPatient = byId(patients, form.elements.patient.value);
-        form.elements.patientSearch.value = selectedPatient?.name || "";
+    form.elements.patientSearch.value = selectedPatient ? patientSuggestionLabel(selectedPatient) : "";
         updateAppointmentPatientCreateHint(form);
       }
       updateAppointmentOutsideHoursWarning(form);
@@ -15481,12 +15502,11 @@ function setupPatientDialog() {
     if (duplicatePatient) {
       const status = $("#patient-save-status");
       if (status) {
-        status.textContent = `Ya existe una ficha para ${duplicatePatient.name}. Se abre la ficha existente.`;
+        status.textContent = "Hay una posible coincidencia. Verifica la identidad y selecciona la ficha manualmente.";
         status.classList.add("error");
       }
-      resetPatientForm(form);
-      dialog.close();
-      openPatientProfile(duplicatePatient.id);
+      $("#patient-form-error").textContent = "Posible coincidencia. Verifica la identidad antes de continuar.";
+      $("#patient-form-error").classList.add("visible");
       return;
     }
     const dniFile = form.elements.dniFile?.files?.[0];
@@ -16999,6 +17019,7 @@ function buildPatientConsentFile(consent, patient = null) {
 }
 
 function ensurePatientConsentFile(consent) {
+  if (!isDemoClinic()) return consent?.signed && consent.fileData ? consent : null;
   if (!consent?.signed) return consent;
   const patient = byId(patients, consent.patientId);
   if (consent.fileData && consent.fileName) return consent;
@@ -17798,7 +17819,9 @@ async function applyClinicalTemplateToTextarea(textarea, template) {
     textarea.focus();
     return;
   }
+  const opened = chart;
   const option = await showTemplateInsertChoice();
+  if (opened !== chart || !matchesChart(selectedPatientId)) return;
   if (option === "replace") {
     textarea.value = template.content;
   } else if (option === "append") {
@@ -17860,15 +17883,18 @@ function openClinicalNoteDialog(noteId) {
 
 async function deleteClinicalNoteById(noteId) {
   if (!clinicalNoteById(noteId)) return failChart();
+  const opened = chart;
   const previousNotes = clinicalNotes.slice();
   clinicalNotes = clinicalNotes.filter((note) => String(note.id) !== String(noteId));
   try {
     await persistClinicalNotesState();
   } catch {
+    if (opened !== chart) return;
     clinicalNotes = previousNotes;
     renderPatientDetail();
     return;
   }
+  if (opened !== chart) return;
   selectedClinicalNoteId = null;
   $("#clinical-note-dialog")?.close();
   renderPatientDetail();
@@ -17981,6 +18007,7 @@ function setupPatientDetail() {
       $("#clinical-note-dialog-error").classList.add("visible");
       return;
     }
+    if (opened !== chart) return;
     $("#clinical-note-dialog").close();
     renderPatientDetail();
   });
