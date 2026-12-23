@@ -63,6 +63,7 @@ from .schemas import (
     BillingStatusOut,
     CheckoutSessionCreate,
     ClinicDataBlobIn,
+    NoteDraftIn,
     ClinicDataBlobOut,
     ClinicalTemplateCreate,
     ClinicalTemplateOut,
@@ -3657,6 +3658,46 @@ def record_revision(data: str) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+def draft_prefix(clinic_id, patient_id):
+    return "draft:" + record_revision(json.dumps([clinic_id, patient_id]))[:32] + ":"
+
+
+def draft_key(user, patient_id):
+    return draft_prefix(user.clinic_id, patient_id) + record_revision(user.id)[:32]
+
+
+def read_note_draft(db, user, patient_id):
+    require_patient_section(db, user)
+    if not db.scalar(select(Patient.id).where(Patient.clinic_id == user.clinic_id, Patient.id == patient_id)):
+        raise HTTPException(404, "Patient not found")
+    row = db.scalar(select(ClinicDataBlob).where(
+        ClinicDataBlob.clinic_id == user.clinic_id, ClinicDataBlob.key == draft_key(user, patient_id)))
+    empty = {"revision": "new", "content": "", "reason": ""}
+    return row, json.loads(row.data_json) if row else empty
+
+
+@app.get("/patients/{patient_id}/note-draft")
+def get_note_draft(patient_id: str, user: User = Depends(current_subscribed_user), db: Session = Depends(get_db)):
+    _, draft = read_note_draft(db, user, patient_id)
+    return dict(draft, patient_id=patient_id)
+
+
+@app.put("/patients/{patient_id}/note-draft")
+def save_note_draft(patient_id: str, payload: NoteDraftIn, user: User = Depends(current_subscribed_user),
+                    db: Session = Depends(get_db)):
+    db.execute(select(Clinic.id).where(Clinic.id == user.clinic_id).with_for_update())
+    row, previous = read_note_draft(db, user, patient_id)
+    if previous["revision"] != payload.expected_revision:
+        raise HTTPException(409, "Draft changed")
+    if row is None:
+        row = ClinicDataBlob(clinic_id=user.clinic_id, key=draft_key(user, patient_id))
+        db.add(row)
+    revision = secrets.token_hex(16)
+    row.data_json = json.dumps(dict(reason=payload.reason, content=payload.content, revision=revision))
+    db.commit()
+    return {"patient_id": patient_id, "revision": revision}
+
+
 def record_index(data: str) -> dict:
     items = json.loads(data)
     if not isinstance(items, list):
@@ -3768,6 +3809,18 @@ def put_clinic_data_blob(
         if payload.expected_revision != record_revision(before):
             raise HTTPException(409, "Stale collection")
         action, identifier = validate_record_change(db, user.clinic_id, key, before, data_json)
+        if key == "clinical-notes" and action == "create":
+            note = record_index(data_json)[identifier]
+            row, draft = read_note_draft(db, user, note["patientId"])
+            if payload.draft_revision is not None:
+                if (not row or draft["revision"] != payload.draft_revision
+                        or draft["content"].strip() != note.get("content")
+                        or draft["reason"].strip() != note.get("reason", "")):
+                    raise HTTPException(409, "Draft changed")
+                # Keep a version tombstone so delayed writes cannot resurrect the draft.
+                row.data_json = json.dumps(dict(content="", reason="", revision=secrets.token_hex(16)))
+            elif draft["content"] or draft["reason"]:
+                raise HTTPException(409, "Draft revision required")
         audit_action(db, user, action, key, hashlib.sha256(identifier.encode()).hexdigest()[:32], request=request)
     if not blob:
         blob = ClinicDataBlob(clinic_id=user.clinic_id, key=key, data_json=data_json)
@@ -4008,6 +4061,13 @@ def delete_patient(patient_id: str, user: User = Depends(require_subscribed_role
         Patient.id == patient_id, Patient.clinic_id == user.clinic_id).with_for_update())
     if not patient:
         raise HTTPException(404, "Patient not found")
+    for value in db.scalars(select(ClinicDataBlob.data_json).where(
+            ClinicDataBlob.clinic_id == user.clinic_id,
+            ClinicDataBlob.key.startswith(draft_prefix(user.clinic_id, patient_id)))):
+        if value:
+            draft = json.loads(value)
+            if draft["content"] or draft["reason"]:
+                raise HTTPException(409, "Patient has pending drafts")
     for model in (LegalRepresentative, LegalRepresentativeDocument, Appointment, PatientPackConsumption):
         if db.scalar(select(model.id).where(model.patient_id == patient_id).limit(1)):
             raise HTTPException(409, "Patient has linked records")

@@ -173,6 +173,13 @@ class ClinicSettingsUpdate(BaseModel):
 class ClinicDataBlobIn(BaseModel):
     data_json: str = "null"
     expected_revision: str | None = None
+    draft_revision: str | None = None
+
+
+class NoteDraftIn(BaseModel):
+    expected_revision: str = Field(min_length=1, max_length=64)
+    reason: str = Field(max_length=4000)
+    content: str = Field(max_length=200000)
 
 
 class ClinicDataBlobOut(BaseModel):

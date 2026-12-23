@@ -26,7 +26,7 @@ async function exercise(browser, mobile) {
     await fill("#login-clinic-select","test-a@example.org");
     await fill('#login-form [name=password]',process.env.DRILL_PASSWORD);
     await click("#login-form .login-submit");
-    if (process.argv.includes("--baseline")) await page.waitForFunction(()=>isAuthenticated && consentTemplates.length && clinicalNotes.length);
+    if (process.argv.includes("--baseline") || process.argv.includes("--hotfix")) await page.waitForFunction(()=>isAuthenticated && consentTemplates.length && clinicalNotes.length);
     else await page.waitForFunction(()=>isAuthenticated && recordVersions.size === 3);
     if (await page.locator("#mobile-menu-toggle[aria-expanded=false]").isVisible()) await click("#mobile-menu-toggle");
     await click("[data-section=pacientes]");
@@ -50,6 +50,58 @@ async function exercise(browser, mobile) {
     const pdf = await page.pdf({pageRanges:"1"});
     phase="login";
     await login();
+    if (process.argv.includes("--hotfix")) {
+      phase="critical isolation";
+      await page.waitForLoadState("networkidle");
+      await open("a1","history");
+      await fill("#clinical-note-form textarea","unsaved A");
+      await click("#close-patient-detail");
+      await page.evaluate(()=>{byId(patients,"a2").hasLegalRepresentative = true});
+      await open("a2","history");
+      await page.waitForLoadState("networkidle");
+      assert.equal(await page.inputValue("#clinical-note-form textarea"),"");
+      assert.ok(await page.evaluate(()=>matchesChart("a2") && !clinicalNoteById("n")
+        && !document.querySelector("#clinical-notes .clinical-note-card")));
+      await page.evaluate(async()=>{
+        for(let i=0;i<20;i++) openPatientProfile(i%2?"a2":"a1");
+        openPatientProfile("a1");
+        const form=document.querySelector("#clinical-note-form");
+        form.elements.content.value="delayed A";
+        const transfer=new DataTransfer();
+        transfer.items.add(new File(["fixture"],"test.pdf"));
+        form.elements.attachment.files=transfer.files;
+        form.requestSubmit();
+        openPatientProfile("a2");
+      });
+      await page.waitForLoadState("networkidle");
+      assert.ok(await page.evaluate(()=>{
+        if(!matchesChart("a2") || clinicalNotes.length!==1) return false;
+        openPatientProfile("a1");
+        const render=renderLegalRepresentativeSection;
+        renderLegalRepresentativeSection=()=>{throw Error("synthetic")};
+        openPatientProfile("a2");
+        renderLegalRepresentativeSection=render;
+        const closed=()=>!chart && !patientProfileOpen && !document.querySelector("#patient-detail-name").textContent
+          && !document.querySelector("#clinical-notes .clinical-note-card");
+        if(!closed()) return false;
+        openPatientProfile("a1");
+        document.querySelector("#patient-detail-name").textContent="Wrong";
+        document.querySelector("#clinical-note-form textarea").value="mismatch";
+        document.querySelector("#clinical-note-form").requestSubmit();
+        if(!closed()) return false;
+        patients.push({...patients[0]});
+        openPatientProfile(patients[0].id);
+        patients.pop();
+        return closed();
+      }));
+      await page.reload();
+      await page.waitForFunction(()=>isAuthenticated && clinicalNotes.length===1);
+      assert.ok(await page.evaluate(async()=>localStorage.getItem("klinia:clinic:backend-a:clinical-notes")==='[{"id":"local"}]'
+        && await caches.has("klinia-legacy-fixture")));
+      assert.deepEqual(errors,[]);
+      console.log("PASS hotfix",mobile?"mobile":"desktop","rapid switches, delayed attachment, wrong header, duplicate ID, failure, legacy preservation");
+      return;
+    }
     if (process.argv.includes("--baseline")) {
       await open("a1","history");
       await fill("#clinical-note-form textarea","draft A");
@@ -130,8 +182,11 @@ async function exercise(browser, mobile) {
     assert.equal(await page.inputValue("#clinical-note-form textarea"),"draft A");
     phase="offline save";
     const endpoint = origin + "/clinic-data/clinical-notes";
+    await page.waitForFunction(()=>!noteDrafts.get("a1")?.dirty && noteDrafts.get("a1")?.revision);
     await page.route(endpoint, route => route.request().method()==="PUT" ? route.abort() : route.continue());
+    const failed = page.waitForEvent("requestfailed", r=>r.url()===endpoint && r.method()==="PUT");
     await page.evaluate(()=>document.querySelector("#clinical-note-form").requestSubmit());
+    await failed;
     await page.waitForFunction(()=>!recordSaving);
     assert.equal(await page.inputValue("#clinical-note-form textarea"),"draft A");
     await page.unroute(endpoint);
@@ -238,7 +293,15 @@ async function exercise(browser, mobile) {
     phase="renderer crash";
     await page.evaluate(()=>openPatientProfile("a1"));
     await click('[data-patient-tab="history"]');
+    await page.waitForFunction(()=>noteDrafts.get("a1")?.revision);
+    const draftUrl = origin + "/patients/a1/note-draft";
+    await page.route(draftUrl, route=>route.request().method()==="PUT" ? route.abort() : route.continue());
     await fill("#clinical-note-form textarea","unsaved fixture");
+    await page.waitForSelector("#retry-draft:visible");
+    await page.unroute(draftUrl);
+    await click("#retry-draft");
+    await page.waitForFunction(()=>document.querySelector("#draft-status").textContent.startsWith("Texto guardado"));
+    assert.ok(await page.evaluate(()=>!Object.values(localStorage).some(x=>x.includes("unsaved fixture"))));
     const crashed = page.waitForEvent("crash");
     const session = await context.newCDPSession(page);
     session.send("Page.crash").catch(()=>{});
@@ -250,7 +313,21 @@ async function exercise(browser, mobile) {
     assert.ok(await page.evaluate(()=>clinicalNotes.some(x=>x.content.endsWith("edit"))
       && !clinicalNotes.some(x=>x.content==="unsaved fixture") && noteDrafts.size===0
       && patientConsents.some(x=>x.signed && x.attachmentData)));
-    console.log("PASS previous SW replaced, cache retained, renderer crash: saved records persisted; unsaved draft lost");
+    await page.evaluate(()=>openPatientProfile("a1"));
+    await page.waitForFunction(()=>document.querySelector("#clinical-note-form textarea").value==="unsaved fixture");
+    assert.ok(await page.evaluate(async()=>{
+      const path="/patients/a1/note-draft";
+      const current=await backendRequest(path);
+      await backendRequest(path,{method:"PUT",body:JSON.stringify({expected_revision:current.revision,reason:"",content:""})});
+      return true;
+    }));
+    await click('[data-patient-tab="history"]');
+    await fill("#clinical-note-form textarea","conflicting edit");
+    await page.waitForFunction(()=>noteDrafts.get("a1")?.conflict);
+    assert.equal(await page.inputValue("#clinical-note-form textarea"),"conflicting edit");
+    assert.deepEqual(errors,[[phase,409,"/patients/a1/note-draft"]]);
+    errors.length=0;
+    console.log("PASS SW, offline retry, crash recovery, no local content, visible conflict");
     phase="expired session";
     await page.route(endpoint,route=>route.fulfill({status:401,json:{detail:"Expired"}}));
     await page.evaluate(()=>refreshRecords(recordEpoch));

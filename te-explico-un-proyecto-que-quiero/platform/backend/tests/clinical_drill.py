@@ -14,7 +14,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "--baseline" in sys.argv
+HOTFIX = "--hotfix" in sys.argv
 SOURCE = ROOT.parents[3] / "klinia-clinical-baseline" / ROOT.parents[1].name / "platform" / "backend" if BASELINE else ROOT
+if HOTFIX:
+    SOURCE = ROOT.parents[3] / "klinia-critical" / ROOT.parents[1].name / "platform" / "backend"
 sys.path.insert(0, str(SOURCE))
 PASSWORD = secrets.token_hex(18)
 PG = os.environ.get("DRILL_PG_BIN", "/usr/lib/postgresql/18/bin/")
@@ -23,7 +26,8 @@ PORT = 58437
 
 def wsl(*args, data=None):
     prefix = ["env", "LD_LIBRARY_PATH=" + os.environ["DRILL_LIB"]] if "DRILL_LIB" in os.environ else []
-    return subprocess.run(["wsl.exe", "--", *prefix, *args], input=data, capture_output=True, check=True).stdout.decode().strip()
+    launcher = ["wsl.exe", "--"] if os.name == "nt" else []
+    return subprocess.run([*launcher, *prefix, *args], input=data, capture_output=True, check=True).stdout.decode().strip()
 
 
 def drill():
@@ -60,6 +64,7 @@ def drill():
             for suffix in ["1", "2"]:
                 db.add(Patient(id=tenant + suffix, clinic_id=tenant, name="Fixture " + tenant + suffix, alert="test"))
         db.add(User(clinic_id="a", name="Staff", email="test-operator@example.org", role=UserRole.staff, password_hash=hash_password(PASSWORD)))
+        db.add(User(clinic_id="a", name="Second", email="test-second@example.org", role=UserRole.owner, password_hash=hash_password(PASSWORD)))
         db.add(ClinicDataBlob(clinic_id="a", key="permissions", data_json='{"staff":["agenda"]}'))
         db.commit()
 
@@ -74,10 +79,19 @@ def drill():
     notes = "/clinic-data/clinical-notes"
     consents = "/clinic-data/patient-consents"
     templates = "/clinic-data/consent-templates"
-    if BASELINE:
+    if BASELINE or HOTFIX:
         def write(path, items):
             return a.put(path, json={"data_json": json.dumps(items)}).status_code
         note = {"id":"n", "patientId":"a1","content":"first","date":"2026-01-01","author":"Fixture"}
+        if HOTFIX:
+            assert write(notes,[note]) == 200
+            assert write(templates,[{"id":"t","name":"Fixture","body":"Fixture"}]) == 200
+            for mode in ("--desktop","--mobile"):
+                protected_instance(mode, PASSWORD)
+                assert json.loads(a.get(notes).json()["data_json"]) == [note]
+                assert json.loads(a.get(consents).json()["data_json"]) == []
+            print("PASS hotfix original API, unchanged clinical notes and consents")
+            return
         assert write(notes, [dict(note, attachmentData="x" * 2100000)]) == 413
         assert write(notes, [note]) == 200
         assert write(notes, [dict(note, content="second")]) == 200
@@ -99,6 +113,24 @@ def drill():
     assert staff.get("/appointments").status_code == 200
     assert all(not x["alert"] for x in staff.get("/patients").json())
     print("PASS restricted staff, agenda and no self-grant")
+    other = TestClient(app)
+    login(other, "second")
+    drafts = "/patients/a1/note-draft"
+    initial = dict(expected_revision="new", content="synthetic", reason="fixture")
+    assert staff.get(drafts).status_code == 403
+    assert TestClient(app).get(drafts).status_code == 401
+    assert b.put(drafts,json=initial).status_code == 404
+    assert b.get(drafts).status_code == 404
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda i:a.put(drafts,json=dict(initial,content=str(i))).status_code,[1,2]))
+    assert sorted(results) == [200,409]
+    assert other.get(drafts).json()["content"] == ""
+    assert a.get("/patients/a2/note-draft").json()["content"] == ""
+    saved = a.get(drafts).json()
+    assert saved["content"] in ["1","2"] and "no-store" in a.get(drafts).headers["cache-control"]
+    assert a.put(drafts,json=dict(initial,content="",reason="",expected_revision=saved["revision"])).status_code == 200
+    assert a.put(drafts,json=initial).status_code == 409
+    print("PASS private draft concurrency, stale retry, role, clinic, user, patient, no-store")
     current = next(item for item in a.get("/patients").json() if item["id"] == "a1")
     def patch_patient(value):
         return a.patch("/patients/a1", json={"expected_updated_at":current["updated_at"],
@@ -284,7 +316,8 @@ def protected_instance(mode, password):
         assert seen[:2] == ["SET", "SET"] and set(seen) == {"SET", "SELECT"}
         assert app.state.backend_setup_status == "ready"
         print("PASS new protected process: SET/SELECT only", flush=True)
-    app.mount("/", StaticFiles(directory=ROOT.parents[1] / "app", html=True))
+    if not any(getattr(route, "path", None) == "" for route in app.routes):
+        app.mount("/", StaticFiles(directory=SOURCE.parents[1] / "app", html=True))
     run_browser(app, mode, check)
 
 
@@ -308,7 +341,8 @@ def run_browser(app, mode, check=None):
             check()
         env = dict(os.environ, DRILL_PASSWORD=PASSWORD)
         env.pop("DATABASE_URL", None)
-        subprocess.run(["node", str(ROOT / "tests" / "clinical_browser.cjs"), mode], env=env, check=True, timeout=110)
+        subprocess.run(["node", str(ROOT / "tests" / "clinical_browser.cjs"), mode] + (["--hotfix"] if HOTFIX else []),
+                       env=env, check=True, timeout=110)
     finally:
         server.should_exit = True
         thread.join(20)
@@ -348,8 +382,6 @@ os.execv(sys.argv[1], sys.argv[1:]+['--pwfile=/proc/self/fd/'+str(fd)])""",
             print(type(error).__name__, [(Path(t.filename).name, t.lineno) for t in traceback.extract_tb(error.__traceback__)[-6:]])
             if isinstance(error, AssertionError):
                 print("check", str(error)[:80])
-            if isinstance(error, subprocess.CalledProcessError) and error.stderr:
-                print("local setup", error.stderr.decode(errors="ignore")[:180])
             sys.exit(1)
         finally:
             os.chdir(original_dir)

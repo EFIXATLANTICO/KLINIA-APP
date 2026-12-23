@@ -1,10 +1,10 @@
-const KLINIA_CACHE = "klinia-clinical-integrity-2";
+const KLINIA_CACHE = "klinia-clinical-integrity-3";
 const KLINIA_PWA_ASSET_CACHE = "klinia-pwa-assets-20260728-icons-v2";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css?v=20260806-legal-representatives",
-  "./app.js?v=clinical-integrity-2",
+  "./app.js?v=clinical-integrity-3",
   "./offline.html",
   "./assets/klinia-logo.svg"
 ];

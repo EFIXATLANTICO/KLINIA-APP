@@ -371,20 +371,100 @@ const noteDrafts = new Map();
 const legacyRecordWarnings = new Set();
 
 function samePatient(id) {
-  return patientProfileOpen && id && String(selectedPatientId) === String(id)
-    && byId(patients, id) && $("#clinical-note-form").dataset.patient === String(id);
+  return isAuthenticated && patientProfileOpen && id && String(selectedPatientId) === String(id)
+    && patients.filter(item => String(item.id) === String(id)).length === 1
+    && byId(patients, id)?.name === $("#patient-detail-name").textContent
+    && $("#clinical-note-form").dataset.patient === String(id);
+}
+
+function draftActive(draft) {
+  return draft.session === recordSession && draft.clinic === activeClinicKey &&
+    draft.token === backendTokenForAccount() && noteDrafts.get(draft.id) === draft && isAuthenticated;
+}
+
+function draftStatus(draft, message, retry = false) {
+  draft.message = message;
+  draft.retry = retry;
+  if (!draftActive(draft) || $("#clinical-note-form").dataset.patient !== draft.id) return;
+  $("#draft-status").textContent = message;
+  $("#retry-draft").hidden = !retry;
+}
+
+async function syncDraft(draft) {
+  if (!draftActive(draft) || draft.conflict || draft.publishing || isDemoClinic()) return;
+  if (draft.pending) return draft.pending;
+  const path = "/patients/" + encodeURIComponent(draft.id) + "/note-draft";
+  draft.pending = (async () => {
+    try {
+      if (!draft.revision) {
+        const remote = await backendRequest(path, {cache:"no-store"});
+        if (!draftActive(draft) || remote.patient_id !== draft.id) throw new Error();
+        if (draft.dirty && (remote.reason || remote.content)) throw Object.assign(new Error(), {status:409});
+        draft.revision = remote.revision;
+        if (!draft.dirty) {
+          draft.reason = remote.reason;
+          draft.content = remote.content;
+          const form = $("#clinical-note-form");
+          if (samePatient(draft.id)) {
+            form.elements.reason.value = draft.reason;
+            form.elements.content.value = draft.content;
+          }
+          draftStatus(draft, draft.content || draft.reason ? "Borrador recuperado del servidor" : "");
+        }
+      }
+      while (draft.dirty && draftActive(draft)) {
+        const {reason, content} = draft;
+        draftStatus(draft, "Guardando texto…");
+        const saved = await backendRequest(path, {method:"PUT",
+          body:JSON.stringify({expected_revision:draft.revision, reason, content})});
+        if (!draftActive(draft) || saved.patient_id !== draft.id || !saved.revision) throw new Error();
+        draft.revision = saved.revision;
+        draft.dirty = content !== draft.content || reason !== draft.reason;
+        if (!draft.dirty) draftStatus(draft, "Texto guardado en servidor. El adjunto se envía al guardar la nota.");
+      }
+    } catch (error) {
+      if (!draftActive(draft)) return;
+      draft.conflict = error.status === 409;
+      draftStatus(draft, draft.conflict
+        ? "Conflicto: este texto solo está en esta pestaña. Revisa la otra sesión antes de cerrar."
+        : "Borrador sin confirmar. No cierres esta pestaña.", !draft.conflict);
+    } finally {
+      draft.pending = null;
+    }
+  })();
+  return draft.pending;
+}
+
+function captureDraft(form) {
+  const draft = noteDrafts.get(form.dataset.patient);
+  if (!draft || !samePatient(draft.id) || !draftActive(draft) || draft.publishing) return;
+  draft.reason = form.elements.reason.value;
+  draft.content = form.elements.content.value;
+  draft.dirty = true;
+  if (draft.conflict || isDemoClinic()) return;
+  draftStatus(draft, "Texto pendiente de guardar");
+  clearTimeout(draft.timer);
+  draft.timer = setTimeout(()=>syncDraft(draft), 350);
 }
 
 function bindNoteForm(id) {
   const form = $("#clinical-note-form");
   const next = id ? String(id) : "";
   if (form.dataset.patient === next) return;
-  if (form.dataset.patient) {
-    noteDrafts.set(form.dataset.patient, { reason: form.elements.reason.value, content: form.elements.content.value });
-  }
   form.reset();
   form.dataset.patient = next;
-  const draft = noteDrafts.get(next);
+  $("#draft-status").textContent = "";
+  $("#retry-draft").hidden = true;
+  let draft = noteDrafts.get(next);
+  if (next && !draft) {
+    draft = {id:next, session:recordSession, clinic:activeClinicKey, token:backendTokenForAccount(),
+      reason:"", content:""};
+    noteDrafts.set(next, draft);
+    if (!isDemoClinic()) {
+      draftStatus(draft, "Consultando borrador…");
+      syncDraft(draft);
+    }
+  } else if (draft) draftStatus(draft, draft.message || "", draft.retry);
   form.elements.reason.value = draft?.reason || "";
   form.elements.content.value = draft?.content || "";
   selectedClinicalNoteId = null;
@@ -403,6 +483,7 @@ function resetRecordSession() {
   loadedLegalRepresentativePatientIds.clear();
   recordVersions.clear();
   bindNoteForm(null);
+  for (const draft of noteDrafts.values()) clearTimeout(draft.timer);
   noteDrafts.clear();
   patientProfileOpen = false;
   $("#patient-detail").classList.add("hidden");
@@ -469,7 +550,7 @@ async function refreshRecords(epoch) {
   renderPatientDetail();
 }
 
-async function commitRecords(key, items) {
+async function commitRecords(key, items, draftRevision) {
   const epoch = recordEpoch;
   if (recordSaving) {
     showToast("Hay un guardado en curso. Espera a que termine.", "warning");
@@ -484,7 +565,7 @@ async function commitRecords(key, items) {
       if (!expected || !backendDataEnabled() || !isAuthenticated) throw new Error();
       const saved = await backendRequest("/clinic-data/" + key, {
         method: "PUT",
-        body: JSON.stringify({ data_json: JSON.stringify(items), expected_revision: expected })
+        body: JSON.stringify({ data_json: JSON.stringify(items), expected_revision: expected, draft_revision:draftRevision })
       });
       if (epoch !== recordEpoch) return false;
       if (!saved?.revision) throw new Error();
@@ -17759,6 +17840,7 @@ async function handleClinicalTemplateSelection(select, textarea) {
   const template = clinicalTemplateById(select?.value || "");
   if (!template) return;
   await applyClinicalTemplateToTextarea(textarea, template);
+  if (textarea?.form?.id === "clinical-note-form") captureDraft(textarea.form);
   select.value = "";
 }
 
@@ -17827,13 +17909,16 @@ function showLegacyRecordWarning(container) {
 }
 
 function setupPatientDetail() {
-  $("#clinical-note-form").addEventListener("input", event => {
-    const form = event.currentTarget;
-    if (!samePatient(form.dataset.patient)) return;
-    noteDrafts.set(form.dataset.patient, { reason: form.elements.reason.value, content: form.elements.content.value });
+  $("#clinical-note-form").addEventListener("input", event => captureDraft(event.currentTarget));
+  $("#retry-draft").addEventListener("click", () => {
+    const draft = noteDrafts.get($("#clinical-note-form").dataset.patient);
+    if (draft) syncDraft(draft);
+  });
+  window.addEventListener("online", () => {
+    for (const draft of noteDrafts.values()) if (draft.retry || draft.dirty) syncDraft(draft);
   });
   window.addEventListener("beforeunload", event => {
-    if (recordSaving || [...noteDrafts.values()].some(draft => draft.reason || draft.content)) {
+    if (recordSaving || [...noteDrafts.values()].some(draft => draft.dirty || draft.publishing)) {
       event.preventDefault();
       event.returnValue = true;
     }
@@ -17872,8 +17957,17 @@ function setupPatientDetail() {
 
     const patientId = selectedPatientId;
     const epoch = recordEpoch;
+    const draft = noteDrafts.get(String(patientId));
+    if (!draft || !draftActive(draft) || draft.publishing || !samePatient(patientId)) return;
+    if (draft.content !== form.elements.content.value || draft.reason !== form.elements.reason.value) captureDraft(form);
+    clearTimeout(draft.timer);
+    if (!isDemoClinic()) {
+      await syncDraft(draft);
+      if (!draftActive(draft) || draft.conflict || draft.dirty || !draft.revision || !samePatient(patientId)) return;
+    }
     const attachmentData = await clinicalAttachment(attachment);
-    if (attachmentData === null || epoch !== recordEpoch || !samePatient(patientId)) return;
+    if (attachmentData === null || epoch !== recordEpoch || !samePatient(patientId) || !draftActive(draft)
+        || draft.content.trim() !== content || draft.publishing || (!isDemoClinic() && draft.dirty)) return;
     const updated = [
       {
         id: crypto.randomUUID(),
@@ -17887,10 +17981,16 @@ function setupPatientDetail() {
       },
       ...clinicalNotes
     ];
-    if (!await commitRecords("clinical-notes", updated)) return;
-    if (noteDrafts.get(String(patientId))?.content.trim() === content) {
-      noteDrafts.delete(String(patientId));
-      if (samePatient(patientId)) form.reset();
+    draft.publishing = true;
+    for (const el of form.elements) el.disabled = true;
+    const published = await commitRecords("clinical-notes", updated, draft.revision);
+    draft.publishing = false;
+    for (const el of form.elements) el.disabled = false;
+    if (!published || !draftActive(draft)) return;
+    noteDrafts.delete(draft.id);
+    if (samePatient(patientId)) {
+      form.reset();
+      form.dataset.patient = "";
     }
     renderPatientDetail();
   });

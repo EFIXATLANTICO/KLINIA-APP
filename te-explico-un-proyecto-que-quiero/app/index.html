@@ -912,6 +912,8 @@
                     <select id="clinical-note-template-select" aria-label="Usar plantilla clinica"></select>
                   </label>
                   <textarea name="content" rows="4" placeholder="Evolucion, tratamiento realizado, observaciones..." required></textarea>
+                  <output id="draft-status" role="status"></output>
+                  <button class="secondary-button" type="button" id="retry-draft" hidden>Reintentar</button>
                   <button class="primary-button" type="submit">Guardar nota</button>
                 </form>
                 <div class="compact-list" id="clinical-notes"></div>
@@ -3028,7 +3030,7 @@
     </dialog>
 
     <script src="https://accounts.google.com/gsi/client?hl=es" async defer></script>
-    <script src="./app.js?v=clinical-integrity-2"></script>
+    <script src="./app.js?v=clinical-integrity-3"></script>
   </body>
 </html>
 

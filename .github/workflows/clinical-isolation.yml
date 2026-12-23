@@ -1,0 +1,38 @@
+name: Clinical isolation
+on:
+  push:
+    branches: [fix/clinical-record-integrity]
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: klinia-critical
+          ref: f55770072af59698255ab1df265a095badeacf2a
+      - name: Prepare disposable runtime
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fixture"
+          source "$RUNNER_TEMP/fixture/bin/activate"
+          pip install -q -r candidate/te-explico-un-proyecto-que-quiero/platform/backend/requirements.txt
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright@1.56.1
+          /usr/lib/postgresql/16/bin/postgres --version
+          google-chrome --version
+      - name: Critical frontend with original backend
+        working-directory: candidate/te-explico-un-proyecto-que-quiero/platform/backend
+        run: |
+          export DRILL_PG_BIN=/usr/lib/postgresql/16/bin/ NODE_PATH="$RUNNER_TEMP/browser/node_modules"
+          "$RUNNER_TEMP/fixture/bin/python" -B -u tests/clinical_drill.py --hotfix
+      - name: Full protected server, browser, restart and isolation
+        working-directory: candidate/te-explico-un-proyecto-que-quiero/platform/backend
+        run: |
+          export DRILL_PG_BIN=/usr/lib/postgresql/16/bin/ NODE_PATH="$RUNNER_TEMP/browser/node_modules"
+          "$RUNNER_TEMP/fixture/bin/python" -B -u tests/clinical_drill.py
