@@ -1,4 +1,5 @@
 import unittest
+import logging
 import httpx
 from unittest.mock import patch
 from datetime import UTC, date, datetime, timedelta
@@ -553,6 +554,39 @@ class CalendarBookingTests(unittest.TestCase):
         self.db.add(row)
         self.db.commit()
         return raw, row
+
+    def test_staging_access_log_strips_query_before_formatting(self):
+        from uvicorn.logging import AccessFormatter
+        record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0,
+            '%s - "%s %s HTTP/%s" %d',
+            ("local", "GET", "/oauth/callback?code=marker&state=marker", "1.1", 302), None)
+        self.assertTrue(calendar._safe_access_record(record))
+        formatted = AccessFormatter("%(request_line)s", use_colors=False).format(record)
+        self.assertEqual(formatted, "GET /oauth/callback HTTP/1.1")
+        self.assertNotIn("marker", record.getMessage())
+        record.args = ()
+        self.assertFalse(calendar._safe_access_record(record))
+
+    def test_staging_exchange_logs_only_safe_categories(self):
+        for reason, expected in (("invalid_client", "invalid_client"), ("private-marker", "unspecified")):
+            raw, _ = self.oauth_state_fixture()
+            reply = httpx.Response(401, json={"error": reason, "error_description": "private-marker"})
+            with patch.object(calendar.settings, "app_env", "staging"), patch.object(
+                calendar.httpx, "request", return_value=reply
+            ), self.assertLogs(calendar.logger, level="WARNING") as logs:
+                response = calendar.google_calendar_oauth_callback(raw, "private-marker", None, self.db)
+            self.assertIn("calendar_integration=error", response.headers["location"])
+            self.assertEqual([r.getMessage() for r in logs.records],
+                             [f"Calendar OAuth failed stage=exchange reason={expected}"])
+
+    def test_staging_userinfo_failure_hides_exception(self):
+        raw, _ = self.oauth_state_fixture()
+        with patch.object(calendar.settings, "app_env", "staging"), patch.object(
+            calendar, "_google_request", side_effect=[{"access_token": "fixture"}, RuntimeError("private-marker")]
+        ), self.assertLogs(calendar.logger, level="WARNING") as logs:
+            calendar.google_calendar_oauth_callback(raw, "private-marker", None, self.db)
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         ["Calendar OAuth failed stage=userinfo reason=internal"])
 
     def test_oauth_state_consumption_survives_rollback_and_rejects_replay(self):
         raw, row = self.oauth_state_fixture()

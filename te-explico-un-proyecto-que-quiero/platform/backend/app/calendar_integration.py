@@ -49,6 +49,21 @@ from .models import (
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+
+def _safe_access_record(record: logging.LogRecord) -> bool:
+    # Uvicorn passes the request target, including the OAuth query, as arg 3.
+    args = record.args
+    if not isinstance(args, tuple) or len(args) != 5 or not isinstance(args[2], str):
+        return False
+    record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+    return True
+
+
+if settings.app_env == "staging":
+    logging.getLogger("uvicorn.access").addFilter(_safe_access_record)
+
+
 router = APIRouter(tags=["Google Calendar y reservas online"])
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -67,7 +82,7 @@ PUBLIC_BOOKING_ROLLOUT_MESSAGE = "Las reservas online no están disponibles para
 
 
 class GoogleCalendarError(RuntimeError):
-    pass
+    oauth_reason = "unspecified"
 
 
 class GoogleCalendarEventMissing(GoogleCalendarError):
@@ -344,7 +359,16 @@ def _google_request(
     if response.status_code == 404:
         raise GoogleCalendarEventMissing("El evento ya no existe en Google Calendar.")
     if response.status_code >= 400:
-        raise GoogleCalendarError(f"Google Calendar respondió HTTP {response.status_code}.")
+        failure = GoogleCalendarError(f"Google Calendar respondió HTTP {response.status_code}.")
+        if method == "POST" and url == GOOGLE_TOKEN_URL and settings.app_env == "staging":
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            reason = body.get("error") if isinstance(body, dict) else None
+            if reason in ("invalid_client", "invalid_grant", "invalid_request", "unauthorized_client", "invalid_scope"):
+                failure.oauth_reason = reason
+        raise failure
     if not response.content:
         return {}
     try:
@@ -1274,6 +1298,7 @@ def google_calendar_oauth_callback(
     if not _calendar_rollout_enabled(clinic.id):
         db.commit()
         return _oauth_frontend_redirect("unavailable")
+    stage = "exchange"
     try:
         token_data = _google_request(
             "POST",
@@ -1286,13 +1311,17 @@ def google_calendar_oauth_callback(
                 "grant_type": "authorization_code",
             },
         )
+        stage = "access_token_missing"
         access_token = str(token_data.get("access_token") or "")
         if not access_token:
             raise GoogleCalendarError("Google no devolvió una credencial de acceso.")
+        stage = "userinfo"
         profile = _google_request("GET", GOOGLE_USERINFO_URL, access_token=access_token)
+        stage = "identity"
         profile_email = str(profile.get("email") or "").strip()
         if not profile_email or profile.get("email_verified") is not True:
             raise GoogleCalendarError("Google no pudo confirmar la identidad de la cuenta.")
+        stage = "connection_lookup"
         connection = _connection_for_clinic(db, clinic.id)
         same_google_identity = bool(connection and may_reuse_refresh_token(
             connection_clinic_id=connection.clinic_id,
@@ -1303,6 +1332,7 @@ def google_calendar_oauth_callback(
             profile_email=profile_email,
             profile_email_verified=profile.get("email_verified"),
         ))
+        stage = "offline_access"
         returned_refresh = str(token_data.get("refresh_token") or "")
         if connection and not same_google_identity and not returned_refresh:
             # The new verified account cannot inherit the previous account's
@@ -1322,6 +1352,8 @@ def google_calendar_oauth_callback(
                 sync_row.sync_status = "disconnected"
                 sync_row.sync_error = None
             db.commit()
+            if settings.app_env == "staging":
+                logger.warning("Calendar OAuth failed stage=offline_access")
             return _oauth_frontend_redirect("error")
         previous_refresh = _decrypt(connection.refresh_token_encrypted) if same_google_identity else None
         refresh_token = str(returned_refresh or previous_refresh or "")
@@ -1336,6 +1368,7 @@ def google_calendar_oauth_callback(
         connection.user_id = user.id
         connection.account_email = profile_email
         connection.calendar_id = connection.calendar_id or "primary"
+        stage = "encryption"
         connection.access_token_encrypted = _encrypt(access_token)
         connection.refresh_token_encrypted = _encrypt(refresh_token)
         connection.token_expires_at = _now_utc() + timedelta(seconds=max(60, int(token_data.get("expires_in") or 3600)))
@@ -1343,6 +1376,7 @@ def google_calendar_oauth_callback(
         connection.enabled = True
         connection.last_error = None
         connection.last_synced_at = _now_utc()
+        stage = "persistence"
         db.flush()
         _audit(
             db,
@@ -1354,9 +1388,13 @@ def google_calendar_oauth_callback(
             metadata={"write_authorized": GOOGLE_EVENTS_SCOPE in _scope_set(connection)},
         )
         db.commit()
-    except Exception:
+    except Exception as exc:
         db.rollback()
-        logger.warning("Google Calendar OAuth callback failed clinic=%s", state_row.clinic_id)
+        if settings.app_env == "staging":
+            reason = exc.oauth_reason if isinstance(exc, GoogleCalendarError) else "internal"
+            logger.warning("Calendar OAuth failed stage=%s reason=%s", stage, reason)
+        else:
+            logger.warning("Google Calendar OAuth callback failed clinic=%s", state_row.clinic_id)
         return _oauth_frontend_redirect("error")
     return _oauth_frontend_redirect("connected")
 
