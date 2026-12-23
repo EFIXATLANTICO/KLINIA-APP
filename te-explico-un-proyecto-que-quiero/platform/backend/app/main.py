@@ -3542,6 +3542,8 @@ def list_reminder_statuses(
     user: User = Depends(current_subscribed_user),
     db: Session = Depends(get_db),
 ) -> list[ReminderStatus]:
+    if not section_allowed(db, user, "automatizaciones"):
+        return []
     items = list(db.scalars(select(ReminderStatus).where(ReminderStatus.clinic_id == user.clinic_id)))
     logger.info(
         "Klinia reminder_statuses load clinic_id=%s user_id=%s count=%s statuses=%s",
@@ -3560,6 +3562,23 @@ def upsert_reminder_status(
     user: User = Depends(current_subscribed_user),
     db: Session = Depends(get_db),
 ) -> ReminderStatus:
+    if not section_allowed(db, user, "automatizaciones"):
+        raise HTTPException(403, "Insufficient permissions")
+    appointment = db.scalar(select(Appointment).where(
+        Appointment.clinic_id == user.clinic_id, Appointment.id == payload.appointment_id
+    ).with_for_update())
+    if not appointment:
+        raise HTTPException(404, "Appointment not found")
+    if payload.patient_id and payload.patient_id != appointment.patient_id:
+        raise HTTPException(409, "Reminder patient mismatch")
+    if payload.metadata_json:
+        try:
+            metadata = json.loads(payload.metadata_json)
+        except ValueError:
+            raise HTTPException(422, "Invalid reminder metadata") from None
+        if (not isinstance(metadata, dict) or metadata.get("patientId", appointment.patient_id) != appointment.patient_id
+                or metadata.get("appointmentId", appointment.id) != appointment.id):
+            raise HTTPException(409, "Reminder reference mismatch")
     item = db.scalar(
         select(ReminderStatus).where(
             ReminderStatus.clinic_id == user.clinic_id,
@@ -3574,8 +3593,9 @@ def upsert_reminder_status(
             appointment_id=payload.appointment_id,
         )
         db.add(item)
-    item.appointment_id = payload.appointment_id
-    item.patient_id = payload.patient_id
+    if item.appointment_id != appointment.id or (item.patient_id and item.patient_id != appointment.patient_id):
+        raise HTTPException(409, "Reminder reference changed")
+    item.patient_id = appointment.patient_id
     item.status = payload.status
     item.channel = payload.channel or "whatsapp"
     item.reminder_type = payload.reminder_type or "manual"
@@ -3583,14 +3603,6 @@ def upsert_reminder_status(
     item.updated_by_name = user.name
     item.sent_at = payload.sent_at or (now if payload.status == "sent" and not item.sent_at else item.sent_at)
     item.metadata_json = payload.metadata_json
-    logger.info(
-        "Klinia reminder_statuses upsert clinic_id=%s user_id=%s appointment_id=%s reminder_key=%s status=%s",
-        user.clinic_id,
-        user.id,
-        payload.appointment_id,
-        payload.reminder_key,
-        payload.status,
-    )
     audit_action(
         db,
         user,
@@ -3607,7 +3619,7 @@ def upsert_reminder_status(
 RECORD_KEYS = {"clinical-notes", "patient-consents", "consent-templates"}
 
 
-def patient_section_allowed(db: Session, user: User) -> bool:
+def section_allowed(db: Session, user: User, section: str) -> bool:
     if not user.clinic_id:
         return False
     if user.role == UserRole.owner:
@@ -3623,13 +3635,17 @@ def patient_section_allowed(db: Session, user: User) -> bool:
         ClinicDataBlob.clinic_id == user.clinic_id, ClinicDataBlob.key == "permissions"))
     try:
         policy = json.loads(permissions) if permissions is not None else {}
-        default = ["pacientes"]
+        default = ["agenda", "pacientes", "rendimiento"]
         if user.role == UserRole.staff:
-            default = policy.get("staff", default)
+            default = policy.get("staff", ["agenda", "pacientes", "automatizaciones", "facturacion"])
         allowed = policy.get("practitioners", {}).get(worker.id, default) if worker else default
-        return isinstance(allowed, list) and "pacientes" in allowed
+        return isinstance(allowed, list) and section in allowed
     except (ValueError, AttributeError):
         return False
+
+
+def patient_section_allowed(db: Session, user: User) -> bool:
+    return section_allowed(db, user, "pacientes")
 
 
 def require_patient_section(db: Session, user: User) -> None:
@@ -3697,6 +3713,14 @@ def validate_record_change(db, clinic_id, key, before, after):
                 if not current["signatureData"].startswith("data:image/png;base64,") or not current["fileData"].startswith("data:text/html;charset=utf-8,"):
                     raise HTTPException(422, "Invalid signature format")
                 action = "sign"
+            if bool(current.get("representativeId")) != (current.get("signerType") == "representative"):
+                raise HTTPException(409, "Representative mismatch")
+            if current.get("signerDocumentId") and not db.scalar(select(LegalRepresentativeDocument.id).where(
+                    LegalRepresentativeDocument.id == current["signerDocumentId"],
+                    LegalRepresentativeDocument.clinic_id == clinic_id,
+                    LegalRepresentativeDocument.patient_id == patient_id,
+                    LegalRepresentativeDocument.representative_id == current.get("representativeId"))):
+                raise HTTPException(409, "Representative document mismatch")
             if current.get("representativeId") and not db.scalar(select(LegalRepresentative.id).where(
                     LegalRepresentative.id == current["representativeId"],
                     LegalRepresentative.patient_id == patient_id, LegalRepresentative.clinic_id == clinic_id,
@@ -3712,6 +3736,8 @@ def get_clinic_data_blob(
     db: Session = Depends(get_db),
 ) -> ClinicDataBlobOut:
     default_value = clinic_data_default(key)
+    if key in {"reminder-actions", "reminder-settings"} and not section_allowed(db, user, "automatizaciones"):
+        return ClinicDataBlobOut(key=key, data_json=default_value, updated_at=None)
     if key in RECORD_KEYS:
         require_patient_section(db, user)
     blob = db.scalar(select(ClinicDataBlob).where(ClinicDataBlob.clinic_id == user.clinic_id, ClinicDataBlob.key == key))
@@ -3729,6 +3755,8 @@ def put_clinic_data_blob(
     db: Session = Depends(get_db),
 ) -> ClinicDataBlobOut:
     ensure_clinic_data_write_allowed(user, key)
+    if key in {"reminder-actions", "reminder-settings"} and not section_allowed(db, user, "automatizaciones"):
+        raise HTTPException(403, "Insufficient permissions")
     data_json = validate_clinic_data_payload(key, payload.data_json)
     if key in RECORD_KEYS:
         # Serialize first insert as well as updates; compare only after acquiring the lock.
@@ -3976,9 +4004,16 @@ def update_patient(patient_id: str, payload: PatientUpdate, user: User = Depends
 def delete_patient(patient_id: str, user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff)), db: Session = Depends(get_db)) -> None:
     require_patient_section(db, user)
     db.execute(select(Clinic.id).where(Clinic.id == user.clinic_id).with_for_update())
-    patient = clinic_item_or_404(db, Patient, patient_id, user.clinic_id)
+    patient = db.scalar(select(Patient).where(
+        Patient.id == patient_id, Patient.clinic_id == user.clinic_id).with_for_update())
+    if not patient:
+        raise HTTPException(404, "Patient not found")
+    for model in (LegalRepresentative, LegalRepresentativeDocument, Appointment, PatientPackConsumption):
+        if db.scalar(select(model.id).where(model.patient_id == patient_id).limit(1)):
+            raise HTTPException(409, "Patient has linked records")
     for data in db.scalars(select(ClinicDataBlob.data_json).where(
-            ClinicDataBlob.clinic_id == user.clinic_id, ClinicDataBlob.key.in_(["clinical-notes", "patient-consents"]))):
+            ClinicDataBlob.clinic_id == user.clinic_id,
+            ClinicDataBlob.key.in_(["clinical-notes", "patient-consents", "patient-packs"]))):
         if any(item.get("patientId") == patient_id for item in record_index(data).values()):
             raise HTTPException(409, "Patient has clinical records")
     audit_action(db, user, "delete-patient", "patient", patient.id)
@@ -4087,6 +4122,7 @@ def create_legal_representative(
     user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff)),
     db: Session = Depends(get_db),
 ) -> LegalRepresentative:
+    require_patient_section(db, user)
     clinic_item_or_404(db, Patient, patient_id, user.clinic_id)
     values = payload.model_dump()
     representative = LegalRepresentative(
@@ -4124,6 +4160,7 @@ def update_legal_representative(
     user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff)),
     db: Session = Depends(get_db),
 ) -> LegalRepresentative:
+    require_patient_section(db, user)
     representative = legal_representative_or_404(db, representative_id, user.clinic_id)
     data = payload.model_dump(exclude_unset=True)
     for field, value in data.items():
@@ -4212,7 +4249,12 @@ def delete_legal_representative_document(
     user: User = Depends(require_subscribed_roles(UserRole.owner)),
     db: Session = Depends(get_db),
 ) -> None:
+    db.execute(select(Clinic.id).where(Clinic.id == user.clinic_id).with_for_update())
     document = clinic_item_or_404(db, LegalRepresentativeDocument, document_id, user.clinic_id)
+    data = db.scalar(select(ClinicDataBlob.data_json).where(
+        ClinicDataBlob.clinic_id == user.clinic_id, ClinicDataBlob.key == "patient-consents"))
+    if data and any(item.get("signerDocumentId") == document_id for item in record_index(data).values()):
+        raise HTTPException(409, "Document referenced by consent")
     audit_action(
         db,
         user,
@@ -4509,6 +4551,8 @@ def list_manual_billing_movements(
     user: User = Depends(current_subscribed_user),
     db: Session = Depends(get_db),
 ) -> list[ManualBillingMovement]:
+    if not section_allowed(db, user, "facturacion"):
+        return []
     return list(
         db.scalars(
             select(ManualBillingMovement)
@@ -4525,6 +4569,8 @@ def create_manual_billing_movement(
     user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff)),
     db: Session = Depends(get_db),
 ) -> ManualBillingMovement:
+    if not section_allowed(db, user, "facturacion"):
+        raise HTTPException(403, "Insufficient permissions")
     movement = ManualBillingMovement(
         clinic_id=user.clinic_id,
         user_id=user.id,
@@ -4550,6 +4596,8 @@ def update_manual_billing_movement(
     user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff)),
     db: Session = Depends(get_db),
 ) -> ManualBillingMovement:
+    if not section_allowed(db, user, "facturacion"):
+        raise HTTPException(403, "Insufficient permissions")
     movement = clinic_item_or_404(db, ManualBillingMovement, movement_id, user.clinic_id)
     data = payload.model_dump(exclude_unset=True)
     if "concept" in data and data["concept"]:
@@ -4568,6 +4616,8 @@ def delete_manual_billing_movement(
     user: User = Depends(require_subscribed_roles(UserRole.owner)),
     db: Session = Depends(get_db),
 ) -> None:
+    if not section_allowed(db, user, "facturacion"):
+        raise HTTPException(403, "Insufficient permissions")
     movement = clinic_item_or_404(db, ManualBillingMovement, movement_id, user.clinic_id)
     audit_action(db, user, "delete-manual-billing-movement", "manual-billing-movement", movement.id)
     db.delete(movement)
@@ -4582,6 +4632,8 @@ def list_appointments(user: User = Depends(current_subscribed_user), db: Session
 
 @app.post("/appointments", response_model=AppointmentOut, status_code=status.HTTP_201_CREATED)
 def create_appointment(payload: AppointmentCreate, user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff, UserRole.practitioner)), db: Session = Depends(get_db)) -> Appointment:
+    # Serialize the schedule check and write, including the first appointment.
+    db.execute(select(Clinic.id).where(Clinic.id == user.clinic_id).with_for_update())
     service: Service | None = None
     for model, item_id in (
         (Patient, payload.patient_id),
@@ -4630,6 +4682,7 @@ def create_appointment(payload: AppointmentCreate, user: User = Depends(require_
 
 @app.patch("/appointments/{appointment_id}", response_model=AppointmentOut)
 def update_appointment(appointment_id: str, payload: AppointmentUpdate, user: User = Depends(require_subscribed_roles(UserRole.owner, UserRole.staff, UserRole.practitioner)), db: Session = Depends(get_db)) -> Appointment:
+    db.execute(select(Clinic.id).where(Clinic.id == user.clinic_id).with_for_update())
     appointment = clinic_item_or_404(db, Appointment, appointment_id, user.clinic_id)
     if user.role == UserRole.practitioner:
         if not user.practitioner:

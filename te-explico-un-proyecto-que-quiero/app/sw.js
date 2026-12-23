@@ -1,10 +1,10 @@
-const KLINIA_CACHE = "klinia-clinical-integrity-1";
+const KLINIA_CACHE = "klinia-clinical-integrity-2";
 const KLINIA_PWA_ASSET_CACHE = "klinia-pwa-assets-20260728-icons-v2";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css?v=20260806-legal-representatives",
-  "./app.js?v=clinical-integrity-1",
+  "./app.js?v=clinical-integrity-2",
   "./offline.html",
   "./assets/klinia-logo.svg"
 ];
@@ -33,16 +33,14 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(
-        keys
-          .filter((key) => key.startsWith("klinia-") && ![KLINIA_CACHE, KLINIA_PWA_ASSET_CACHE].includes(key))
-          .map((key) => caches.delete(key))
-      ))
-      .then(() => self.clients.claim())
-  );
+  // Preserve previous caches for offline recovery; never serve them.
+  event.waitUntil(self.clients.claim());
 });
+
+async function currentAsset(request, name = KLINIA_CACHE) {
+  const cache = await caches.open(name);
+  return (await cache.match(request)) || (await caches.open(KLINIA_CACHE)).match("./offline.html");
+}
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
@@ -59,7 +57,7 @@ self.addEventListener("fetch", (event) => {
           caches.open(KLINIA_CACHE).then((cache) => cache.put("./index.html", copy)).catch(() => null);
           return response;
         })
-        .catch(() => caches.match("./index.html").then((cached) => cached || caches.match("./offline.html")))
+        .catch(() => currentAsset("./offline.html"))
     );
     return;
   }
@@ -76,7 +74,7 @@ self.addEventListener("fetch", (event) => {
           caches.open(KLINIA_PWA_ASSET_CACHE).then((cache) => cache.put(event.request, copy)).catch(() => null);
           return response;
         })
-        .catch(() => caches.match(event.request))
+        .catch(() => currentAsset(event.request, KLINIA_PWA_ASSET_CACHE))
     );
     return;
   }
@@ -89,12 +87,12 @@ self.addEventListener("fetch", (event) => {
           caches.open(KLINIA_CACHE).then((cache) => cache.put(event.request, copy)).catch(() => null);
           return response;
         })
-        .catch(() => caches.match(event.request).then((cached) => cached || caches.match("./offline.html")))
+        .catch(() => currentAsset(event.request))
     );
     return;
   }
 
   if (requestUrl.pathname === "/assets/klinia-logo.svg") {
-    event.respondWith(caches.match(event.request).then(cached => cached || fetch(event.request)));
+    event.respondWith(fetch(event.request).catch(() => currentAsset(event.request)));
   }
 });

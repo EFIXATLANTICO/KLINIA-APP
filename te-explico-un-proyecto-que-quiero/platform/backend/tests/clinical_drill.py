@@ -2,6 +2,7 @@
 import base64
 import concurrent.futures
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import secrets
@@ -29,6 +30,7 @@ def drill():
     from app.main import app
     from app.db import engine, Base, SessionLocal
     from app.models import Clinic, User, Patient, UserRole, ClinicDataBlob, AuditLog
+    from app.models import Practitioner, Service, Room
     from app.security import hash_password
     from fastapi.testclient import TestClient
     from sqlalchemy import select
@@ -37,11 +39,23 @@ def drill():
     with engine.connect() as conn:
         print("Isolated PostgreSQL", conn.dialect.server_version_info)
     Base.metadata.create_all(engine)
+    if not BASELINE:
+        # Model only documented physical drift, in the newly created fixture.
+        with engine.begin() as conn:
+            for table, field in (("users", "force_password_change"), ("audit_logs", "result"),
+                                 ("clinics", "working_days"), ("clinics", "opening_start"), ("clinics", "opening_end")):
+                conn.exec_driver_sql(f"ALTER TABLE {table} ALTER COLUMN {field} DROP NOT NULL")
+            conn.exec_driver_sql("DROP INDEX ix_users_google_sub")
     with SessionLocal() as db:
+        if not BASELINE:
+            db.add(User(name="Fixture", email=os.environ["SUPERADMIN_EMAIL"], role=UserRole.superadmin,
+                        password_hash=hash_password(PASSWORD)))
         for tenant in ["a", "b"]:
             email = f"test-{tenant}@example.org"
             db.add(Clinic(id=tenant, email=email, name=f"Fixture {tenant}", subscription_status="active"))
             db.flush()
+            for model in (Practitioner, Service, Room):
+                db.add(model(clinic_id=tenant, id=tenant, name="Fixture"))
             db.add(User(clinic_id=tenant, name="Fixture", email=email, role=UserRole.owner, password_hash=hash_password(PASSWORD)))
             for suffix in ["1", "2"]:
                 db.add(Patient(id=tenant + suffix, clinic_id=tenant, name="Fixture " + tenant + suffix, alert="test"))
@@ -95,6 +109,51 @@ def drill():
     assert staff.patch("/patients/a1", json={"name":"Wrong"}).status_code == 403
     assert a.patch("/patients/a1", json={"name":"Stale"}).status_code == 409
     print("PASS patient concurrent edit, clinic and permission checks")
+    slot = dict(patient_id="a1", practitioner_id="a", service_id="a", room_id="a",
+                start="10:00", end="11:00", date="2027-01-11")
+    def book(_):
+        return a.post("/appointments", json=slot).status_code
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        assert sorted(pool.map(book, range(4))) == [201,409,409,409]
+    assert b.post("/appointments",json=slot).status_code == 404
+    assert b.post("/appointments", json=dict(slot, patient_id="b1", practitioner_id="b",
+                                             service_id="b", room_id="b")).status_code == 201
+    aid = a.get("/appointments").json()[0]["id"]
+    path = "/appointments/"+aid
+    assert a.patch(path,json={"start":"11:00"}).status_code == 200
+    reminder = dict(appointment_id=aid, patient_id="a1", reminder_key=aid+":manual", status="prepared")
+    assert a.post("/reminder-statuses",json=reminder).status_code == 200
+    assert staff.get("/reminder-statuses").json() == []
+    assert staff.post("/reminder-statuses",json=reminder).status_code == 403
+    assert staff.get("/clinic-data/reminder-actions").json()["data_json"] == "[]"
+    assert b.post("/reminder-statuses",json=reminder).status_code == 404
+    assert a.post("/reminder-statuses",json=dict(reminder,patient_id="a2")).status_code == 409
+    assert a.post("/reminder-statuses",json=dict(reminder,metadata_json='{"patientId":"a2"}')).status_code == 409
+    assert a.patch(path,json={"status":"cancelled"}).status_code == 200
+    assert b.patch(path,json={"status":"confirmed"}).status_code == 404
+    print("PASS concurrent schedule, independent clinic, move, reminders, cancellation")
+    billing = "/manual-billing-movements"
+    movement = a.post(billing,json=dict(type="charge",amount_cents=1100,date=slot["date"],concept="Fixture"))
+    assert movement.status_code == 201
+    bill = billing + "/" + movement.json()["id"]
+    assert staff.get(billing).json() == []
+    assert staff.patch(bill,json={"amount_cents":1}).status_code == 403
+    assert staff.delete(bill).status_code == 403
+    assert a.patch(bill,json={"amount_cents":1200}).json()["amount_cents"] == 1200
+    assert b.patch(bill,json={"amount_cents":1}).status_code == 404
+    assert a.delete(bill).status_code == 204
+    packs = "/clinic-data/patient-packs"
+    pack = dict(id="synthetic", patientId="a1", serviceId="a", sessions=2, used=0, paymentStatus="authorized")
+    assert a.put(packs,json={"data_json":json.dumps([pack])}).status_code == 200
+    complete = dict(status="completed", metadata_json=json.dumps({"plannedPatientPackId":"synthetic"}))
+    for _ in range(2):
+        assert a.patch(path,json=complete).status_code == 200
+        assert json.loads(a.get(packs).json()["data_json"])[0]["used"] == 1
+    assert a.patch(path,json=dict(complete,patient_id="a2")).status_code == 409
+    assert a.patch(path,json={"status":"cancelled"}).status_code == 200
+    assert json.loads(a.get(packs).json()["data_json"])[0]["used"] == 0
+    assert a.put(packs,json={"data_json":"[]"}).status_code == 200
+    print("PASS billing write isolation, pack consumption, retry and reversal")
 
     def read(client, path):
         response = client.get(path)
@@ -112,9 +171,28 @@ def drill():
         put(path, items, read(a, path)[1], status)
 
     pdf = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4\n" + b" " * 1600000 + b"%%EOF").decode()
-    note = dict(id="n", patientId="a1", content="one", attachmentName="fixture.pdf", attachmentData=pdf)
+    note = dict(id=123, patientId="a1", content="one", reason="Reason", diagnosis="Historic", attachmentName="fixture.pdf", attachmentData=pdf)
+    representatives = "/patients/a2/legal-representatives"
+    rep = dict(first_name="Test", last_name="Guardian", can_sign_consents=True)
+    assert staff.post(representatives,json=rep).status_code == 403
+    rid = a.post(representatives,json=rep).json()["id"]
+    rep_path = "/legal-representatives/" + rid
+    assert staff.patch(rep_path,json={"first_name":"Changed"}).status_code == 403
+    documents = rep_path + "/documents"
+    doc = a.post(documents,json=dict(file_name="fixture.pdf",mime_type="application/pdf",data_url=pdf))
+    assert doc.status_code == 201
+    assert b.get(documents).status_code == 404 and staff.get(documents).status_code == 403
+    assert a.delete("/patients/a2").status_code == 409
+    assert a.get(documents).json()[0]["data_url"] == pdf
+    print("PASS representative files, cascade protection and role isolation")
     change(notes, [dict(note, patientId="b1")], 404)
     change(notes, [dict(note, attachmentData="")], 422)
+    for size, status in [(5000000, 200), (5000001, 422)]:
+        data = b"%PDF-1.4\n" + b" " * (size - 14) + b"%%EOF"
+        change(notes, [dict(note, attachmentData="data:application/pdf;base64," +
+                            base64.b64encode(data).decode())], status)
+        assert len(base64.b64decode(read(a, notes)[0][0]["attachmentData"].split(",")[1])) == 5000000
+    print("PASS PDF size boundary; rejected write preserved previous bytes")
     change(notes, [note])
     assert read(b, notes)[0] == []
     change(notes, [dict(note, patientId="a2")], 409)
@@ -134,6 +212,8 @@ def drill():
     change(consents, [draft])
     signed = dict(draft, signed=True, signatureData="data:image/png;base64,Zg==", signedAt="2026-01-01",
                   fileData="data:text/html;charset=utf-8,fixture")
+    change(consents, [dict(signed,signerType="representative",representativeId=rid)],409)
+    change(consents, [dict(signed,signerDocumentId=doc.json()["id"])],409)
     change(consents, [signed])
     change(consents, [], 409)
     change(consents, [dict(signed, body="Changed")], 409)
@@ -157,20 +237,66 @@ def drill():
     with SessionLocal() as db:
         assert db.scalar(select(AuditLog).where(AuditLog.action == "revoke"))
     print("PASS fresh session and audit")
-    app.mount("/", StaticFiles(directory=ROOT.parents[1] / "app", html=True))
     for mode in ["--desktop", "--mobile"]:
-        run_browser(app, mode)
+        if mode == "--mobile":
+            before = [read(fresh, key) for key in (consents, notes)]
+            engine.dispose()
+            wsl(PG+"pg_ctl", "-D", directory, "-l", directory+"/test.log", "-m", "fast", "-w", "restart")
+            assert before == [read(fresh, key) for key in (consents, notes)]
+            assert fresh.get(documents).json()[0]["data_url"] == pdf
+            print("PASS PostgreSQL restart and exact collections")
+        child = multiprocessing.get_context("spawn").Process(target=protected_instance, args=(mode, PASSWORD))
+        child.start()
+        child.join(145)
+        if child.is_alive():
+            child.terminate()
+            child.join()
+        assert child.exitcode == 0
         engine.dispose()
         stored, _ = read(fresh, consents)
+        assert next(row for row in read(fresh, notes)[0] if row["id"] == 123)["diagnosis"] == "Historic"
         assert any(x.get("body") == "Edited consent" and x.get("attachmentData") for x in stored)
         print("PASS database after server shutdown", mode)
     engine.dispose()
 
 
-def run_browser(app, mode):
+def protected_instance(mode, password):
+    global PASSWORD
+    PASSWORD = password
+    from app.main import app
+    from app.db import engine
+    from fastapi.staticfiles import StaticFiles
+    from sqlalchemy import event
+    assert engine.url.host == "127.0.0.1" and engine.url.port == PORT
+    seen = []
+    def trace(conn, cursor, statement, *args):
+        seen.append(statement.strip().split()[0].upper())
+    event.listen(engine, "before_cursor_execute", trace)
+    from fastapi.responses import PlainTextResponse
+
+    @app.get("/fixture-previous.js")
+    def previous_worker():
+        return PlainTextResponse("self.addEventListener('install',()=>self.skipWaiting());",
+                                 media_type="application/javascript")
+
+    def check():
+        event.remove(engine, "before_cursor_execute", trace)
+        assert seen[:2] == ["SET", "SET"] and set(seen) == {"SET", "SELECT"}
+        assert app.state.backend_setup_status == "ready"
+        print("PASS new protected process: SET/SELECT only", flush=True)
+    app.mount("/", StaticFiles(directory=ROOT.parents[1] / "app", html=True))
+    run_browser(app, mode, check)
+
+
+def run_browser(app, mode, check=None):
+    import asyncio
     import uvicorn
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=18273, log_level="critical", access_log=False))
-    thread = threading.Thread(target=server.run, daemon=True)
+    def serve():
+        # Windows Proactor can leave a reset Chrome socket registered at shutdown.
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(server.serve())
+    thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     try:
         for _ in range(120):
@@ -178,12 +304,14 @@ def run_browser(app, mode):
                 break
             time.sleep(.1)
         assert server.started
+        if check:
+            check()
         env = dict(os.environ, DRILL_PASSWORD=PASSWORD)
         env.pop("DATABASE_URL", None)
         subprocess.run(["node", str(ROOT / "tests" / "clinical_browser.cjs"), mode], env=env, check=True, timeout=110)
     finally:
         server.should_exit = True
-        thread.join(6)
+        thread.join(20)
         assert not thread.is_alive()
 
 
@@ -211,6 +339,9 @@ os.execv(sys.argv[1], sys.argv[1:]+['--pwfile=/proc/self/fd/'+str(fd)])""",
                 f"-p {PORT} -h 127.0.0.1 -k {directory}", "-w", "start")
             started = True
             os.environ["DATABASE_URL"] = f"postgresql+psycopg://fixture:{password}@127.0.0.1:{PORT}/postgres"
+            if not BASELINE:
+                os.environ.update(APP_ENV="production", VERIFY_ONLY_STARTUP="true",
+                                  SUPERADMIN_EMAIL="fixture-admin@example.org", SUPERADMIN_PASSWORD=secrets.token_hex(18))
             drill()
         except Exception as error:
             import traceback

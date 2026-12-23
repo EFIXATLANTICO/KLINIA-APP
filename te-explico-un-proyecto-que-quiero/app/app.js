@@ -244,23 +244,13 @@ function loadClinicStateFor(clinicKey, key, fallback) {
 }
 
 function loadClinicState(key, fallback) {
-  if ((key === "patients" || recordKeys.has(key)) && activeClinicKey !== demoClinicKey) return fallback;
+  if (serverOnlyKeys.has(key) && activeClinicKey !== demoClinicKey) return fallback;
   return loadClinicStateFor(activeClinicKey, key, fallback);
 }
 
 function saveClinicState(key, value) {
-  if ((key === "patients" || recordKeys.has(key)) && activeClinicKey !== demoClinicKey) return;
+  if (serverOnlyKeys.has(key) && activeClinicKey !== demoClinicKey) return;
   if (typeof window === "undefined" || typeof localStorage === "undefined") {
-    return;
-  }
-
-  if (backendDataEnabled() && key === "appointments") {
-    try {
-      localStorage.removeItem(`klinia:${clinicStateKey(key)}`);
-      localStorage.removeItem(`clinicaflow:${clinicStateKey(key)}`);
-    } catch (error) {
-      console.warn("Klinia appointments cache cleanup skipped.", error);
-    }
     return;
   }
 
@@ -371,6 +361,8 @@ async function refreshPatientPacksFromBackend() {
 }
 
 const recordKeys = new Set(["clinical-notes", "patient-consents", "consent-templates"]);
+const serverOnlyKeys = new Set([...recordKeys, "patients", "appointments", "patient-packs",
+  "manual-billing-movements", "reminder-actions", "attendance-records"]);
 const recordVersions = new Map();
 let recordEpoch = 0;
 let recordSession = 0;
@@ -1616,6 +1608,7 @@ function friendlyBackendDetailMessage(message, status = 0) {
   return text || `Error ${status || "desconocido"}`;
 }
 async function backendRequest(path, options = {}) {
+  const requestSession = recordSession;
   const headers = {
     "Content-Type": "application/json",
     ...(options.headers || {})
@@ -1660,6 +1653,10 @@ async function backendRequest(path, options = {}) {
     }
   }
   if (!response.ok) {
+    if (response.status === 401 && isAuthenticated && token && !options.token &&
+        requestSession === recordSession && token === backendTokenForAccount()) {
+      clearAuthenticatedSessionForBackend("La sesión ha caducado. Vuelve a iniciar sesión.");
+    }
     const message = payload?.detail || `Error ${response.status}`;
     const error = new Error(friendlyBackendDetailMessage(message, response.status));
     error.status = response.status;
@@ -4983,18 +4980,8 @@ async function syncClinicDataCollection(key, localValue, fallback, normalizer = 
   const session = recordSession;
   const backendValue = await loadClinicDataFromBackend(key, fallback);
   if (session !== recordSession || !backendDataEnabled()) throw new Error("Sesión finalizada");
-  const normalizedBackend = normalizer(backendValue ?? fallback);
-  const normalizedLocal = normalizer(localValue ?? fallback);
-  if (!isEmptySyncedClinicData(normalizedBackend)) {
-    return normalizedBackend;
-  }
-  if (!isEmptySyncedClinicData(normalizedLocal)) {
-    if (canWriteSyncedClinicDataKey(key)) {
-      await saveClinicDataToBackend(key, normalizedLocal);
-    }
-    return normalizedLocal;
-  }
-  return normalizer(fallback);
+  // Server emptiness is authoritative, never a request to restore this browser.
+  return normalizer(backendValue ?? fallback);
 }
 
 async function syncImportedClinicDataBlobsToBackend() {
@@ -5022,146 +5009,6 @@ async function deleteAppointmentFromBackend(appointmentId) {
   }
   if (!looksLikeBackendId(appointmentId)) return;
   await backendRequest(`/appointments/${encodeURIComponent(appointmentId)}`, { method: "DELETE" });
-}
-
-async function uploadLocalCollectionToBackend(localItems, saveItem) {
-  const items = [];
-  const idMap = new Map();
-  for (const item of localItems) {
-    const saved = await saveItem(item, "");
-    if (item?.id && saved?.id) {
-      idMap.set(String(item.id), saved.id);
-    }
-    items.push(saved);
-  }
-  return { items, idMap };
-}
-
-function remapId(value, idMap) {
-  return idMap.get(String(value || "")) || value;
-}
-
-function remapBackendReferences(maps) {
-  const hasPatientMap = maps.patients.size > 0;
-  const hasPractitionerMap = maps.practitioners.size > 0;
-  const hasRoomMap = maps.rooms.size > 0;
-  const hasServiceMap = maps.services.size > 0;
-  if (!hasPatientMap && !hasPractitionerMap && !hasRoomMap && !hasServiceMap) {
-    return;
-  }
-  appointments = appointments.map((appointment) => ({
-    ...appointment,
-    patientId: remapId(appointment.patientId, maps.patients),
-    practitionerId: remapId(appointment.practitionerId, maps.practitioners),
-    roomId: remapId(appointment.roomId, maps.rooms),
-    serviceId: remapId(appointment.serviceId, maps.services)
-  }));
-  groups = groups.map((group) => ({
-    ...group,
-    practitionerId: remapId(group.practitionerId, maps.practitioners),
-    roomId: remapId(group.roomId, maps.rooms),
-    serviceId: remapId(group.serviceId, maps.services),
-    patientIds: (group.patientIds || []).map((patientId) => remapId(patientId, maps.patients))
-  }));
-  clinicalNotes = clinicalNotes.map((note) => ({
-    ...note,
-    patientId: remapId(note.patientId, maps.patients)
-  }));
-  patientConsents = patientConsents.map((consent) => ({
-    ...consent,
-    patientId: remapId(consent.patientId, maps.patients)
-  }));
-  patientPacks = patientPacks.map((pack) => ({
-    ...pack,
-    patientId: remapId(pack.patientId, maps.patients),
-    serviceId: remapId(pack.serviceId, maps.services)
-  }));
-  availabilityBlocks = availabilityBlocks.map((block) => ({
-    ...block,
-    practitionerId: remapId(block.practitionerId, maps.practitioners)
-  }));
-  groupSessionOverrides = groupSessionOverrides.map((override) => ({
-    ...override,
-    practitionerId: remapId(override.practitionerId, maps.practitioners)
-  }));
-  if (selectedPatientId) {
-    selectedPatientId = remapId(selectedPatientId, maps.patients);
-  }
-  if (currentSession?.practitionerId) {
-    currentSession = {
-      ...currentSession,
-      practitionerId: remapId(currentSession.practitionerId, maps.practitioners)
-    };
-    saveState("session", currentSession);
-  }
-  saveClinicState("appointments", appointments);
-  saveClinicState("groups", groups);
-  saveClinicState("clinical-notes", clinicalNotes);
-  saveClinicState("patient-consents", patientConsents);
-  saveClinicState("patient-packs", patientPacks);
-  saveClinicState("availability-blocks", availabilityBlocks);
-  saveSyncedClinicState("group-session-overrides", groupSessionOverrides);
-}
-
-function appointmentWithBackendReferences(appointment, maps) {
-  const end = appointment.end || appointmentEnd(appointment);
-  return {
-    ...appointment,
-    end,
-    patientId: remapId(appointment.patientId, maps.patients),
-    practitionerId: remapId(appointment.practitionerId, maps.practitioners),
-    roomId: remapId(appointment.roomId, maps.rooms),
-    serviceId: remapId(appointment.serviceId, maps.services)
-  };
-}
-
-function appointmentCanSyncToBackend(appointment) {
-  return looksLikeBackendId(appointment.patientId)
-    && looksLikeBackendId(appointment.practitionerId)
-    && looksLikeBackendId(appointment.roomId)
-    && looksLikeBackendId(appointment.serviceId)
-    && Boolean(appointment.date && appointment.start);
-}
-
-async function bootstrapBackendDataIfNeeded(apiData) {
-  const maps = {
-    patients: new Map(),
-    practitioners: new Map(),
-    rooms: new Map(),
-    services: new Map()
-  };
-  let { apiPatients, apiPractitioners, apiRooms, apiServices, apiAppointments } = apiData;
-
-  // An empty server response is not permission to re-create cached patients.
-  if (!apiPractitioners.length && practitioners.length) {
-    const uploaded = await uploadLocalCollectionToBackend(practitioners, savePractitionerToBackend);
-    apiPractitioners = uploaded.items;
-    maps.practitioners = uploaded.idMap;
-  }
-  if (!apiRooms.length && rooms.length) {
-    const uploaded = await uploadLocalCollectionToBackend(rooms, saveRoomToBackend);
-    apiRooms = uploaded.items;
-    maps.rooms = uploaded.idMap;
-  }
-  if (!apiServices.length && services.length) {
-    const uploaded = await uploadLocalCollectionToBackend(services, saveServiceToBackend);
-    apiServices = uploaded.items;
-    maps.services = uploaded.idMap;
-  }
-
-  remapBackendReferences(maps);
-
-  if (!apiAppointments.length && appointments.length) {
-    const readyAppointments = appointments
-      .map((appointment) => appointmentWithBackendReferences(appointment, maps))
-      .filter(appointmentCanSyncToBackend);
-    if (readyAppointments.length === appointments.length) {
-      const uploaded = await uploadLocalCollectionToBackend(readyAppointments, saveAppointmentToBackend);
-      apiAppointments = uploaded.items;
-    }
-  }
-
-  return { apiPatients, apiPractitioners, apiRooms, apiServices, apiAppointments };
 }
 
 function minutes(time) {
@@ -8930,14 +8777,14 @@ function renderPatientContents(patient) {
           <span>${escapeHtml(item.createdAt)} - ${escapeHtml(patientConsentStatusText(item))}${item.city ? ` - ${escapeHtml(item.city)}` : ""}${item.signatureDate ? ` - ${escapeHtml(formatConsentDate(item.signatureDate))}` : ""}</span>
           ${item.attachmentData ? `<button type="button" class="secondary-button" data-download-consent-pdf="${escapeHtml(item.id)}">Descargar PDF: ${escapeHtml(item.attachmentName)}</button>` : ""}
           ${item.signerType === "representative" ? `<span>Consentimiento firmado por ${escapeHtml(item.signerName || "Representante legal")}, ${escapeHtml(item.signerRelationship || "representante legal")} y representante legal del paciente.</span>` : ""}
-          ${item.signed ? `
+          ${item.signed && item.fileData ? `
             <div class="signed-consent-file">
               <strong>${escapeHtml(item.fileName || "consentimiento-firmado.html")}</strong>
               <span>Archivo firmado guardado en la ficha</span>
               <button class="secondary-button compact-inline-button" type="button" data-open-patient-consent-file="${escapeHtml(item.id)}">Abrir</button>
               <button class="secondary-button compact-inline-button" type="button" data-download-patient-consent-file="${escapeHtml(item.id)}">Descargar</button>
             </div>
-          ` : `<p>${escapeHtml(excerptText(item.body || "Consentimiento asignado al paciente."))}</p>`}
+          ` : `<p>${item.signed ? "Original firmado no disponible. Requiere revisión." : escapeHtml(excerptText(item.body || "Consentimiento asignado al paciente."))}</p>`}
         </div>
         <div class="compact-actions">
           <button class="secondary-button compact-inline-button" type="button" data-review-patient-consent="${escapeHtml(item.id)}">Revisar</button>
@@ -10995,17 +10842,11 @@ async function loadReminderStatusesFromBackend({ persist = true } = {}) {
   if (!backendDataEnabled() || isSuperadminSession()) {
     return reminderActions;
   }
+  const session = recordSession;
   const rows = await backendRequest("/reminder-statuses", { timeoutMs: 15000 });
+  if (session !== recordSession) throw new Error("Sesión finalizada");
   const backendActions = Array.isArray(rows) ? rows.map(reminderActionFromBackendStatus) : [];
-  console.info("[Klinia reminders] loaded statuses", {
-    count: backendActions.length,
-    statuses: backendActions.reduce((acc, item) => {
-      acc[item.status] = (acc[item.status] || 0) + 1;
-      return acc;
-    }, {})
-  });
   reminderActions = mergeReminderActions(backendActions, reminderActions);
-  saveClinicState("reminder-actions", reminderActions);
   if (persist && backendActions.length) {
     await persistReminderActionsState(true, { strict: false });
   }
@@ -11017,22 +10858,10 @@ async function saveReminderStatusToBackend(action) {
     return null;
   }
   const payload = reminderBackendPayload(action);
-  console.info("[Klinia reminders] saving status", {
-    reminder_id: payload.reminder_key,
-    appointment_id: payload.appointment_id,
-    patient_id: payload.patient_id,
-    status: payload.status
-  });
   const row = await backendRequest("/reminder-statuses", {
     method: "POST",
     body: JSON.stringify(payload),
     timeoutMs: 15000
-  });
-  console.info("[Klinia reminders] saved status response", {
-    reminder_id: row?.reminder_key,
-    appointment_id: row?.appointment_id,
-    status: row?.status,
-    updated_at: row?.updated_at
   });
   return reminderActionFromBackendStatus(row);
 }
@@ -12172,7 +12001,7 @@ function kliniaLocalStorageSnapshot() {
       continue;
     }
     const value = localStorage.getItem(storageKey);
-    if (!recordKeys.has(key) && value) {
+    if (!serverOnlyKeys.has(key) && value) {
       data[storageKey] = JSON.stringify(JSON.parse(value), (field, entry) =>
         /password|token|secret|credential/i.test(field) ? undefined : entry);
     }
@@ -12956,13 +12785,6 @@ async function hydrateFromApi(options = {}) {
     let apiRooms = apiRoomsResult.value;
     let apiServices = apiServicesResult.value;
     let apiAppointments = apiAppointmentsResult.value;
-    ({ apiPatients, apiPractitioners, apiRooms, apiServices, apiAppointments } = await bootstrapBackendDataIfNeeded({
-      apiPatients,
-      apiPractitioners,
-      apiRooms,
-      apiServices,
-      apiAppointments
-    }));
     if (recordSession !== session || activeClinicKey !== hydrationClinicKey
       || (hydrationClinicId && hydrationClinicId !== String(currentClinicAccount()?.backendClinicId || ""))
       || !isCurrentAgendaPractitionerRequest(hydrationClinicKey, practitionerRequestId)) {
@@ -13001,9 +12823,6 @@ async function hydrateFromApi(options = {}) {
     if (recordSession !== session || activeClinicKey !== hydrationClinicKey) {
       return coreDataApplied;
     }
-    if (!apiManualMovements.length && manualBillingMovements.length) {
-      apiManualMovements = await Promise.all(manualBillingMovements.map((item) => saveManualBillingMovementToBackend(item)));
-    }
     clinicalTemplates = normalizeClinicalTemplates(apiClinicalTemplates.map(apiClinicalTemplateToUi));
     manualBillingMovements = apiManualMovements.map(apiManualBillingMovementToUi);
     attendanceRecords = apiAttendanceRecords.map(apiAttendanceRecordToUi);
@@ -13017,16 +12836,11 @@ async function hydrateFromApi(options = {}) {
     groupSessionOverrides = await syncForSession("group-session-overrides", groupSessionOverrides, [], normalizeGroupSessionOverrides);
     sessionPacks = normalizeSessionPacks(await syncForSession("session-packs", sessionPacks, [], normalizeSessionPacks));
     patientPacks = normalizePatientPacks(await syncForSession("patient-packs", patientPacks, [], normalizePatientPacks));
-    const localReminderActions = loadClinicState("reminder-actions", []);
-    const syncedReminderActions = await syncForSession("reminder-actions", reminderActions, [], (value) => Array.isArray(value) ? value : []);
-    reminderActions = mergeReminderActions(syncedReminderActions, localReminderActions);
+    reminderActions = await syncForSession("reminder-actions", reminderActions, [], (value) => Array.isArray(value) ? value : []);
     await loadReminderStatusesFromBackend({ persist: false }).catch((error) => {
       console.warn("Klinia reminder statuses load failed", error);
     });
     if (session !== recordSession) return false;
-    if (JSON.stringify(reminderActions) !== JSON.stringify(syncedReminderActions)) {
-      await persistReminderActionsState(true, { strict: false });
-    }
     reminderSettings = {
       ...defaultReminderSettings(),
       ...(await syncForSession("reminder-settings", reminderSettings, defaultReminderSettings(), (value) => value && typeof value === "object" && !Array.isArray(value) ? value : defaultReminderSettings()))
@@ -13034,34 +12848,13 @@ async function hydrateFromApi(options = {}) {
     permissionSettings = normalizePermissionSettings(await syncForSession("permissions", permissionSettings, defaultPermissionSettings, normalizePermissionSettings));
     availabilityBlocks = await syncForSession("availability-blocks", availabilityBlocks, [], (value) => Array.isArray(value) ? value : []);
     clinicLogo = await syncForSession("clinic-logo", clinicLogo, "", (value) => typeof value === "string" ? value : "");
-    syncPatientPackUsageFromAppointments({ persist: true });
-    syncReminderLinksFromAppointments({ persist: true });
+    syncPatientPackUsageFromAppointments({ persist: false });
+    syncReminderLinksFromAppointments({ persist: false });
     if (!byId(patients, selectedPatientId)) {
       closePatientProfile();
       selectedPatientId = null;
     }
-    saveClinicState("patients", patients);
-    saveClinicState("practitioners", practitioners);
-    saveClinicState("rooms", rooms);
-    saveClinicState("services", services);
-    saveClinicState("appointments", appointments);
-    saveClinicState("clinical-notes", clinicalNotes);
-    saveClinicState("clinical-templates", clinicalTemplates);
-    saveClinicState("manual-billing-movements", manualBillingMovements);
-    saveClinicState("attendance-records", attendanceRecords);
-    saveClinicState("groups", groups);
-    saveClinicState("group-dropins", groupDropIns);
-    saveSyncedClinicState("group-completions", groupCompletions);
-    saveClinicState("group-session-overrides", groupSessionOverrides);
-    saveClinicState("session-packs", sessionPacks);
-    saveSyncedClinicState("patient-packs", patientPacks);
-    saveClinicState("consent-templates", consentTemplates);
-    saveClinicState("patient-consents", patientConsents);
-    persistReminderActionsState(false);
-    saveClinicState("reminder-settings", reminderSettings);
-    saveClinicState("permissions", permissionSettings);
-    saveSyncedClinicState("availability-blocks", availabilityBlocks);
-    saveClinicState("clinic-logo", clinicLogo);
+    // Never overwrite legacy browser evidence or push stale state during hydration.
     backendLastSyncAt = Date.now();
     backendInitialLoadPending = false;
     backendInitialLoadError = false;
@@ -16860,35 +16653,8 @@ function setupConfiguration() {
       reminderActions = [];
       loadActiveClinicData(demoClinicKey);
     } else {
-      const account = clinicAccountByKey(activeClinicKey);
-      const confirmed = await confirmClinicReset(`Vas a resetear pacientes, citas, trabajadores, salas y servicios de ${clinic.name}. La clínica seguirá existiendo para poder entrar de nuevo.`);
-      if (!confirmed) {
-        $("#clinic-save-status").textContent = "Reset cancelado. No se ha cambiado nada.";
-        return;
-      }
-      deleteClinicStorage(activeClinicKey);
-      ensureClinicAccount(account);
-      saveClinicState("clinic", {
-        name: account.name,
-        email: account.email || "",
-        phone: account.phone || ""
-      });
-      saveClinicState("patients", []);
-      saveClinicState("appointments", []);
-      saveClinicState("clinical-notes", []);
-      saveClinicState("clinical-templates", []);
-      saveClinicState("services", []);
-      saveClinicState("practitioners", []);
-      saveClinicState("rooms", []);
-      saveClinicState("groups", []);
-      saveClinicState("availability-blocks", []);
-      saveClinicState("permissions", defaultPermissionSettings);
-      saveClinicState("group-dropins", []);
-      saveClinicState("group-completions", []);
-      saveClinicState("group-session-overrides", []);
-      saveClinicState("reminder-actions", []);
-      reminderActions = [];
-      loadActiveClinicData(account.key);
+      $("#clinic-save-status").textContent = "El restablecimiento local está deshabilitado para proteger las copias existentes.";
+      return;
     }
     renderLoginClinics();
     renderFilters();
@@ -17177,10 +16943,7 @@ function buildPatientConsentFile(consent, patient = null) {
 }
 
 function ensurePatientConsentFile(consent) {
-  if (!consent?.signed) return consent;
-  const patient = byId(patients, consent.patientId);
-  if (consent.fileData && consent.fileName) return consent;
-  return { ...consent, ...buildPatientConsentFile(consent, patient) };
+  return consent?.signed && consent.fileData ? consent : null;
 }
 
 
@@ -17230,6 +16993,10 @@ async function deletePatientConsent(consentId) {
 
 async function emailPatientConsent(consentId) {
   const consent = patientConsentById(consentId);
+  if (!consent?.signed || consent.revoked || !consent.fileData) {
+    showToast("No hay un original firmado vigente.", "warning");
+    return;
+  }
   const patient = byId(patients, consent?.patientId);
   if (!consent || !patient) {
     return;
@@ -17238,17 +17005,11 @@ async function emailPatientConsent(consentId) {
     await showNotice("Email no disponible", "Este paciente no tiene email en su ficha. Añadelo antes de enviar el consentimiento.", { variant: "warning" });
     return;
   }
-  const subject = `Consentimiento informado - ${consent.templateName || "Klinia"}`;
+  const subject = "Documento disponible";
   const body = [
-    `Hola ${patient.name || ""},`,
+    "Hola,",
     "",
-    `Te enviamos el consentimiento informado firmado en ${clinic.name || "la clinica"}.`,
-    "",
-    "Resumen del documento:",
-    consent.body || "",
-    "",
-    `Fecha: ${consent.signatureDateLabel || formatConsentDate(consent.signatureDate) || ""}`,
-    `Ciudad: ${consent.city || ""}`,
+    "Tu documento está disponible. Contacta con el centro para acceder de forma segura.",
     "",
     "Un saludo."
   ].join("\n");
@@ -17450,12 +17211,7 @@ function consentSignerData(form, patient) {
     && item.canSignConsents
   );
   if (!representative) {
-    return {
-      signerType: "patient",
-      representativeId: "",
-      signerName: patient?.name || "Paciente",
-      signerRelationship: "paciente"
-    };
+    return null;
   }
   const representativeDocument = legalRepresentativeDocuments.find((item) =>
     String(item.representativeId) === String(representative.id)
@@ -17591,6 +17347,11 @@ function setupPatientConsentsAndPacks() {
     }
     const now = new Date().toISOString();
     const signer = consentSignerData(form, patient);
+    if (!signer) {
+      error.textContent = "No se puede confirmar el representante. Revisa la ficha.";
+      error.classList.add("visible");
+      return;
+    }
     const nextBase = {
       ...(existing || {}),
       id: existing?.id || crypto.randomUUID(),
@@ -18161,7 +17922,6 @@ function setupPatientDetail() {
           ...item,
           date: form.elements.date.value || note.date || todayIso(),
           reason: form.elements.reason.value.trim(),
-          diagnosis: "",
           content,
           attachmentName: attachment ? attachment.name : form.elements.removeAttachment.checked ? "" : note.attachmentName || "",
           attachmentData: nextAttachmentData,

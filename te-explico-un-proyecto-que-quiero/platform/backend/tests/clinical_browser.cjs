@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const origin = "http://127.0.0.1:18273";
 async function exercise(browser, mobile) {
   const context = await browser.newContext({viewport: mobile ? {width:390,height:844}:{width:1400,height:940}, isMobile:mobile, hasTouch:mobile});
-  const page = await context.newPage();
+  let page = await context.newPage();
   const errors = [];
   let phase = "entry";
   await context.route("**/*", route => {
@@ -12,10 +12,13 @@ async function exercise(browser, mobile) {
     if (url.hostname === "api.kliniasolutions.com") errors.push("production attempt");
     return route.abort();
   });
-  page.on("pageerror", e => errors.push(e.name + ":" + e.message.slice(0,90)));
-  page.on("response", r => { if (r.status()>=400 && r.url().startsWith(origin)) errors.push([phase,r.status(),new URL(r.url()).pathname]) });
-  await page.addInitScript(base => window.KLINIA_API_BASE_URL=base,origin);
-  page.setDefaultTimeout(7500);
+  const attach = async () => {
+    page.on("pageerror", e => errors.push(e.name));
+    page.on("response", r => { if (r.status()>=400 && r.url().startsWith(origin)) errors.push([phase,r.status(),new URL(r.url()).pathname]) });
+    await page.addInitScript(base => window.KLINIA_API_BASE_URL=base,origin);
+    page.setDefaultTimeout(7500);
+  };
+  await attach();
   const click = selector => page.locator(selector).first().click();
   const fill = (selector, text) => page.locator(selector).fill(text);
   const login = async () => {
@@ -33,6 +36,16 @@ async function exercise(browser, mobile) {
     await click('[data-patient-tab="'+tab+'"]');
   };
   try {
+    if (!process.argv.includes("--baseline")) {
+      await page.goto(origin+"/health");
+      await page.evaluate(async () => {
+        await navigator.serviceWorker.register("/fixture-previous.js");
+        await navigator.serviceWorker.ready;
+        const old = await caches.open("klinia-legacy-fixture");
+        await old.put("/index.html",new Response("old shell"));
+        localStorage.setItem("klinia:clinic:backend-a:clinical-notes",'[{"id":"local"}]');
+      });
+    }
     await page.goto(origin);
     const pdf = await page.pdf({pageRanges:"1"});
     phase="login";
@@ -64,6 +77,19 @@ async function exercise(browser, mobile) {
       return;
     }
     phase="homonyms and export scope";
+    await page.waitForLoadState("networkidle");
+    const writes = [];
+    const watch = req => { if (!["GET","OPTIONS","HEAD"].includes(req.method())) writes.push(req.method()) };
+    context.on("request", watch);
+    assert.ok(await page.evaluate(async () => {
+      manualBillingMovements = [{id:"legacy"}];
+      patientPacks = [{id:"legacy"}];
+      return await runBackendHydration() && !manualBillingMovements.length && !patientPacks.length;
+    }));
+    await page.waitForLoadState("networkidle");
+    context.off("request", watch);
+    assert.deepEqual(writes, []);
+    console.log("PASS stale billing and packs: hydration with zero writes");
     assert.ok(await page.evaluate(async () => {
       const previous = patients;
       try {
@@ -102,8 +128,34 @@ async function exercise(browser, mobile) {
     await click("#close-patient-detail");
     await open("a1","history");
     assert.equal(await page.inputValue("#clinical-note-form textarea"),"draft A");
+    phase="offline save";
+    const endpoint = origin + "/clinic-data/clinical-notes";
+    await page.route(endpoint, route => route.request().method()==="PUT" ? route.abort() : route.continue());
+    await page.evaluate(()=>document.querySelector("#clinical-note-form").requestSubmit());
+    await page.waitForFunction(()=>!recordSaving);
+    assert.equal(await page.inputValue("#clinical-note-form textarea"),"draft A");
+    await page.unroute(endpoint);
+    phase="slow write while switching";
+    let resume;
+    const hold = new Promise(resolve=>{resume=resolve});
+    await page.route(endpoint,async route=>{
+      if (route.request().method()==="PUT") await hold;
+      await route.continue();
+    });
+    const pending = page.waitForRequest(req=>req.url()===endpoint && req.method()==="PUT");
+    await page.evaluate(()=>document.querySelector("#clinical-note-form").requestSubmit());
+    await pending;
+    await page.evaluate(()=>openPatientProfile("a2"));
+    resume();
+    await page.waitForFunction(()=>!recordSaving);
+    assert.ok(await page.evaluate(()=>samePatient("a2") && !document.querySelector("#clinical-notes .clinical-note-card")
+      && clinicalNotes.some(n=>n.content==="draft A" && n.patientId==="a1")));
+    await page.unroute(endpoint);
+    await page.evaluate(()=>openPatientProfile("a1"));
+    await click('[data-patient-tab="history"]');
+    console.log("PASS aborted and delayed save during switch");
     phase="note edit";
-    await click("[data-edit-note]");
+    await click('[data-edit-note="123"]');
     await fill("#clinical-note-dialog-form textarea",mobile?"mobile edit":"desktop edit");
     await click('#clinical-note-dialog-form [type=submit]');
     await page.waitForSelector("#clinical-note-dialog",{state:"hidden"});
@@ -169,7 +221,12 @@ async function exercise(browser, mobile) {
       assert.equal(await page.evaluate(()=>activeSection),section);
     }
     phase="service worker";
-    await page.waitForFunction(()=>Boolean(navigator.serviceWorker.controller));
+    await page.waitForFunction(()=>navigator.serviceWorker.controller?.scriptURL.endsWith("/sw.js"));
+    assert.ok(await page.evaluate(async()=> {
+      const old = await caches.open("klinia-legacy-fixture");
+      return (await old.match("/index.html"))?.text().then(value=>value==="old shell" &&
+        localStorage.getItem("klinia:clinic:backend-a:clinical-notes")==='[{"id":"local"}]');
+    }));
     assert.equal(await page.evaluate(async()=> {
       for (const name of await caches.keys()) {
         const cache=await caches.open(name);
@@ -177,12 +234,38 @@ async function exercise(browser, mobile) {
       }
       return false;
     }),false);
-    assert.equal(errors.length,0);
+    assert.deepEqual(errors,[]);
+    phase="renderer crash";
+    await page.evaluate(()=>openPatientProfile("a1"));
+    await click('[data-patient-tab="history"]');
+    await fill("#clinical-note-form textarea","unsaved fixture");
+    const crashed = page.waitForEvent("crash");
+    const session = await context.newCDPSession(page);
+    session.send("Page.crash").catch(()=>{});
+    await crashed;
+    page = await context.newPage();
+    await attach();
+    await page.goto(origin);
+    await page.waitForFunction(()=>isAuthenticated && recordVersions.size===3);
+    assert.ok(await page.evaluate(()=>clinicalNotes.some(x=>x.content.endsWith("edit"))
+      && !clinicalNotes.some(x=>x.content==="unsaved fixture") && noteDrafts.size===0
+      && patientConsents.some(x=>x.signed && x.attachmentData)));
+    console.log("PASS previous SW replaced, cache retained, renderer crash: saved records persisted; unsaved draft lost");
+    phase="expired session";
+    await page.route(endpoint,route=>route.fulfill({status:401,json:{detail:"Expired"}}));
+    await page.evaluate(()=>refreshRecords(recordEpoch));
+    assert.ok(await page.evaluate(()=>!isAuthenticated && !clinicalNotes.length && !patientConsents.length &&
+      !patients.length && !recordVersions.size && !noteDrafts.size));
+    assert.deepEqual(errors,[[phase,401,"/clinic-data/clinical-notes"]]);
+    await page.waitForLoadState("networkidle");
+    const newTab = await context.newPage();
+    await newTab.addInitScript(base => window.KLINIA_API_BASE_URL=base,origin);
+    await newTab.goto(origin);
+    assert.ok(await newTab.evaluate(()=>!isAuthenticated && !clinicalNotes.length && !patientConsents.length));
+    await newTab.close();
+    console.log("PASS 401 cleared clinical view and new tab");
     console.log("PASS",mobile?"mobile":"desktop","patient edit, representative, rapid switch, fail-closed, draft PDF, signing, reload, login, SW");
   } catch(e) {
-    console.log(await page.evaluate(()=>[document.querySelector("#patient-consent-error").textContent,
-      [...document.querySelectorAll("#patient-consent-form :invalid")].map(el=>el.name),
-      document.querySelector("#toast")?.textContent]));
     console.error("FAIL",phase,errors,e.name,e.stack.split("\n").filter(x=>x.includes("clinical_browser.cjs")).slice(0,2));
     process.exitCode=1;
   } finally {await context.close()}
