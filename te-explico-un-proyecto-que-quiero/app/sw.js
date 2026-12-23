@@ -1,10 +1,10 @@
-const KLINIA_CACHE = "klinia-20260806-legal-representatives";
+const KLINIA_CACHE = "klinia-clinical-identity-1";
 const KLINIA_PWA_ASSET_CACHE = "klinia-pwa-assets-20260728-icons-v2";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./styles.css?v=20260806-legal-representatives",
-  "./app.js?v=20260806-legal-representatives",
+  "./app.js?v=clinical-identity-1",
   "./offline.html",
   "./assets/klinia-logo.svg"
 ];
@@ -33,24 +33,23 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(
-        keys
-          .filter((key) => key.startsWith("klinia-") && ![KLINIA_CACHE, KLINIA_PWA_ASSET_CACHE].includes(key))
-          .map((key) => caches.delete(key))
-      ))
-      .then(() => self.clients.claim())
-  );
+  // Preserve previous caches for offline recovery; never serve them.
+  event.waitUntil(self.clients.claim());
 });
+
+async function currentAsset(request, name = KLINIA_CACHE) {
+  const cache = await caches.open(name);
+  return (await cache.match(request)) || (await caches.open(KLINIA_CACHE)).match("./offline.html");
+}
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
 
   const requestUrl = new URL(event.request.url);
   if (requestUrl.origin !== self.location.origin) return;
+  if (event.request.headers.has("Authorization") || requestUrl.pathname.startsWith("/api/")) return;
 
-  if (event.request.mode === "navigate") {
+  if (event.request.mode === "navigate" && ["/", "/index.html"].includes(requestUrl.pathname) && !requestUrl.search) {
     event.respondWith(
       fetch(event.request, { cache: "no-store" })
         .then((response) => {
@@ -58,7 +57,7 @@ self.addEventListener("fetch", (event) => {
           caches.open(KLINIA_CACHE).then((cache) => cache.put("./index.html", copy)).catch(() => null);
           return response;
         })
-        .catch(() => caches.match("./index.html").then((cached) => cached || caches.match("./offline.html")))
+        .catch(() => currentAsset("./offline.html"))
     );
     return;
   }
@@ -75,7 +74,7 @@ self.addEventListener("fetch", (event) => {
           caches.open(KLINIA_PWA_ASSET_CACHE).then((cache) => cache.put(event.request, copy)).catch(() => null);
           return response;
         })
-        .catch(() => caches.match(event.request))
+        .catch(() => currentAsset(event.request, KLINIA_PWA_ASSET_CACHE))
     );
     return;
   }
@@ -88,21 +87,12 @@ self.addEventListener("fetch", (event) => {
           caches.open(KLINIA_CACHE).then((cache) => cache.put(event.request, copy)).catch(() => null);
           return response;
         })
-        .catch(() => caches.match(event.request).then((cached) => cached || caches.match("./offline.html")))
+        .catch(() => currentAsset(event.request))
     );
     return;
   }
 
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request)
-        .then((response) => {
-          const copy = response.clone();
-          caches.open(KLINIA_CACHE).then((cache) => cache.put(event.request, copy)).catch(() => null);
-          return response;
-        })
-        .catch(() => caches.match("./offline.html"));
-    })
-  );
+  if (requestUrl.pathname === "/assets/klinia-logo.svg") {
+    event.respondWith(fetch(event.request).catch(() => currentAsset(event.request)));
+  }
 });

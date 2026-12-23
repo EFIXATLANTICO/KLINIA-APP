@@ -244,10 +244,12 @@ function loadClinicStateFor(clinicKey, key, fallback) {
 }
 
 function loadClinicState(key, fallback) {
+  if (!isDemoClinic() && ["patients", "clinical-notes", "patient-consents"].includes(key)) return fallback;
   return loadClinicStateFor(activeClinicKey, key, fallback);
 }
 
 function saveClinicState(key, value) {
+  if (!isDemoClinic() && ["patients", "clinical-notes", "patient-consents", "appointments"].includes(key)) return;
   if (typeof window === "undefined" || typeof localStorage === "undefined") {
     return;
   }
@@ -1179,6 +1181,8 @@ function formatShortDate(value) {
 }
 
 function loadActiveClinicData(clinicKey = demoClinicKey) {
+  closePatientProfile();
+  chartSession++;
   const account = clinicAccountByKey(clinicKey);
   activeClinicKey = account.key;
   saveState("active-clinic-key", activeClinicKey);
@@ -1374,6 +1378,7 @@ function showProfileLoginStep(clinicKey) {
 }
 
 function deleteClinicStorage(clinicKey) {
+  if (clinicKey !== demoClinicKey) return;
   ["clinic", "patients", "appointments", "clinical-notes", "clinical-templates", "services", "practitioners", "rooms", "groups", "availability-blocks", "group-dropins", "group-completions", "group-session-overrides", "permissions", "reminder-actions", "reminder-settings", "patient-consents", "patient-packs", "manual-billing-movements", "attendance-records", "consent-templates", "session-packs", "clinic-logo"].forEach((key) => {
     localStorage.removeItem(`klinia:${clinicStateKeyFor(clinicKey, key)}`);
   });
@@ -4166,11 +4171,13 @@ function apiLegalRepresentativeDocumentToUi(item) {
 }
 
 async function refreshLegalRepresentativesForPatient(patientId) {
+  const session = chartSession;
   if (!patientId || !backendDataEnabled()) {
     loadedLegalRepresentativePatientIds.add(String(patientId || ""));
     return legalRepresentatives.filter((item) => String(item.patientId) === String(patientId));
   }
   const items = await backendRequest(`/patients/${encodeURIComponent(patientId)}/legal-representatives`);
+  if (session !== chartSession || items.some(item => item.patient_id !== patientId)) throw new Error("Ficha no verificable");
   legalRepresentatives = [
     ...legalRepresentatives.filter((item) => String(item.patientId) !== String(patientId)),
     ...items.map(apiLegalRepresentativeToUi)
@@ -4179,6 +4186,7 @@ async function refreshLegalRepresentativesForPatient(patientId) {
   const representatives = legalRepresentatives.filter((item) => String(item.patientId) === String(patientId));
   const documents = await Promise.all(representatives.map(async (representative) => {
     const rows = await backendRequest(`/legal-representatives/${encodeURIComponent(representative.id)}/documents`);
+    if (session !== chartSession || rows.some(item => item.patient_id !== patientId || item.representative_id !== representative.id)) throw new Error("Documento no verificable");
     return rows.map(apiLegalRepresentativeDocumentToUi);
   }));
   legalRepresentativeDocuments = [
@@ -8133,29 +8141,59 @@ function patientDuplicateFor(form, editingPatientId = "") {
 }
 
 function openPatientProfile(patientId) {
+  if (!canAccessSection("pacientes")) return closePatientProfile();
+  if (chart?.id !== patientId) closePatientProfile();
   selectedPatientId = patientId;
   patientProfileOpen = true;
-  document.body.classList.add("patient-profile-open");
-  renderPatientDetail();
+  if (!renderPatientDetail()) return;
+  const opened = chart;
   setPatientProfileTab("info");
   refreshLegalRepresentativesForPatient(patientId)
     .then(() => {
-      if (patientProfileOpen && String(selectedPatientId) === String(patientId)) {
+      if (opened === chart && matchesChart(patientId)) {
         renderPatientDetail();
       }
     })
     .catch((error) => {
-      console.error("Klinia legal representative load failed", error);
-      if (patientProfileOpen && String(selectedPatientId) === String(patientId)) {
-        renderLegalRepresentativeSection(byId(patients, patientId), { error: true });
-      }
+      if (opened === chart) failChart();
     });
 }
 
+let chart = null;
+let chartSession = 0;
+
+function matchesChart(id) {
+  return Boolean(chart && patientProfileOpen && isAuthenticated && canAccessSection("pacientes")
+    && chart.id === selectedPatientId && chart.id === id && chart.clinic === activeClinicKey
+    && chart.token === backendTokenForAccount() && chart.session === chartSession
+    && patients.filter(item => String(item.id) === String(id)).length === 1
+    && chart.name === byId(patients, id)?.name && chart.name === $("#patient-detail-name").textContent
+    && !$("#patient-detail").classList.contains("hidden"));
+}
+
+function failChart() {
+  closePatientProfile();
+  showToast("No se pudo verificar la identidad de la ficha. Vuelve a abrirla.", "error");
+  return false;
+}
+
 function closePatientProfile() {
+  chart = null;
   patientProfileOpen = false;
   document.body.classList.remove("patient-profile-open");
   $("#patient-detail")?.classList.add("hidden");
+  for (const id of ["patient-detail-name","patient-detail-data","clinical-notes","patient-consents",
+                     "legal-representatives-list","patient-appointments","patient-packs"]) {
+    document.getElementById(id)?.replaceChildren();
+  }
+  for (const id of ["clinical-note-dialog","patient-consent-dialog","legal-representative-dialog"]) {
+    document.getElementById(id)?.close();
+  }
+  for (const id of ["clinical-note-form","clinical-note-dialog-form","patient-consent-form","legal-representative-form"]) {
+    document.getElementById(id)?.reset();
+  }
+  selectedClinicalNoteId = null;
+  clearPatientConsentCanvas();
 }
 
 function readFileAsDataUrl(file) {
@@ -8413,7 +8451,7 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
         </div>
       </div>`
     : "";
-  $("[data-legal-adult-review]").forEach((button) => {
+  $$("[data-legal-adult-review]").forEach((button) => {
     button.addEventListener("click", async () => {
       const decision = button.dataset.legalAdultReview;
       try {
@@ -8481,8 +8519,8 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
         </article>`;
     }).join("");
 
-  $("[data-edit-legal-representative]").forEach((button) => button.addEventListener("click", () => openLegalRepresentativeDialog(button.dataset.editLegalRepresentative)));
-  $("[data-toggle-legal-representative]").forEach((button) => button.addEventListener("click", async () => {
+  $$("[data-edit-legal-representative]").forEach((button) => button.addEventListener("click", () => openLegalRepresentativeDialog(button.dataset.editLegalRepresentative)));
+  $$("[data-toggle-legal-representative]").forEach((button) => button.addEventListener("click", async () => {
     const representative = legalRepresentatives.find((item) => String(item.id) === String(button.dataset.toggleLegalRepresentative));
     if (!representative) return;
     if (representative.isActive) {
@@ -8504,11 +8542,11 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
       button.disabled = false;
     }
   }));
-  $("[data-open-legal-document]").forEach((button) => button.addEventListener("click", () => {
+  $$("[data-open-legal-document]").forEach((button) => button.addEventListener("click", () => {
     const documentItem = legalRepresentativeDocuments.find((item) => String(item.id) === String(button.dataset.openLegalDocument));
     if (documentItem?.dataUrl) openDataUrlDocument(documentItem.dataUrl, documentItem.fileName);
   }));
-  $("[data-delete-legal-document]").forEach((button) => button.addEventListener("click", async () => {
+  $$("[data-delete-legal-document]").forEach((button) => button.addEventListener("click", async () => {
     const confirmed = await showConfirm({
       title: "Eliminar documento",
       message: "¿Deseas eliminar este documento acreditativo?",
@@ -8523,7 +8561,7 @@ function renderLegalRepresentativeSection(patient, { error = false } = {}) {
       showToast(`No se pudo eliminar el documento: ${deleteError.message}`, "error");
     }
   }));
-  $("[data-upload-legal-document]").forEach((button) => button.addEventListener("click", async () => {
+  $$("[data-upload-legal-document]").forEach((button) => button.addEventListener("click", async () => {
     const representative = legalRepresentatives.find((item) => String(item.id) === String(button.dataset.uploadLegalDocument));
     const fileInput = document.querySelector(`[data-legal-document-file="${CSS.escape(button.dataset.uploadLegalDocument)}"]`);
     const typeSelect = document.querySelector(`[data-legal-document-type="${CSS.escape(button.dataset.uploadLegalDocument)}"]`);
@@ -8582,7 +8620,7 @@ function setupLegalRepresentatives() {
     event.preventDefault();
     const form = event.currentTarget;
     const error = $("#legal-representative-error");
-    if (!selectedPatientId) return;
+    if (!matchesChart(selectedPatientId)) return failChart();
     const payload = {
       id: selectedLegalRepresentativeId,
       patientId: selectedPatientId,
@@ -8653,14 +8691,34 @@ function setupLegalRepresentatives() {
 
 function renderPatientDetail() {
   const detail = $("#patient-detail");
-  const patient = byId(patients, selectedPatientId);
-  if (!patient || !patientProfileOpen) {
-    detail.classList.add("hidden");
-    document.body.classList.remove("patient-profile-open");
-    return;
+  detail.classList.add("hidden");
+  if (!patientProfileOpen) return false;
+  try {
+    const patient = byId(patients, selectedPatientId);
+    if (!patient?.id || !patient.name || (patient.clinicKey && patient.clinicKey !== activeClinicKey)
+        || (chart && (chart.id !== patient.id || chart.clinic !== activeClinicKey || chart.name !== patient.name))) {
+      return failChart();
+    }
+    chart ||= { id: patient.id, name: patient.name, clinic: activeClinicKey,
+      session: chartSession, token: backendTokenForAccount() };
+    for (const items of [clinicalNotes, patientConsents]) {
+      const ids = new Set();
+      for (const item of items) {
+        if (!item.id || ids.has(String(item.id)) || (item.clinicKey && item.clinicKey !== activeClinicKey)) {
+          return failChart();
+        }
+        ids.add(String(item.id));
+      }
+    }
+    renderVerifiedChart(patient);
+    detail.classList.remove("hidden");
+    return matchesChart(patient.id) || failChart();
+  } catch {
+    return failChart();
   }
+}
 
-  detail.classList.remove("hidden");
+function renderVerifiedChart(patient) {
   document.body.classList.add("patient-profile-open");
   populateClinicalTemplateSelectors();
   refreshPatientPackTemplateSelector();
@@ -8902,7 +8960,7 @@ function renderPatientDetail() {
 
   $$("[data-open-note-file]").forEach((button) => {
     button.addEventListener("click", () => {
-      const note = clinicalNotes.find((item) => String(item.id) === String(button.dataset.openNoteFile));
+      const note = clinicalNoteById(button.dataset.openNoteFile);
       if (note?.attachmentData) {
         openDataUrlDocument(note.attachmentData, note.attachmentName || "Archivo clinico");
       }
@@ -8910,7 +8968,7 @@ function renderPatientDetail() {
   });
   $$("[data-download-note-file]").forEach((button) => {
     button.addEventListener("click", () => {
-      const note = clinicalNotes.find((item) => String(item.id) === String(button.dataset.downloadNoteFile));
+      const note = clinicalNoteById(button.dataset.downloadNoteFile);
       if (note?.attachmentData) {
         downloadDataUrlFile(note.attachmentData, note.attachmentName || "archivo-clinico");
       }
@@ -12664,6 +12722,7 @@ async function hydrateFromApi(options = {}) {
   }
 
   const hydrationClinicKey = activeClinicKey;
+  const session = chartSession;
   const hydrationClinicId = String(currentClinicAccount()?.backendClinicId || "");
   const practitionerRequestId = options.practitionerRequestId || beginAgendaPractitionerLoad(hydrationClinicKey);
   let coreDataApplied = false;
@@ -12782,14 +12841,18 @@ async function hydrateFromApi(options = {}) {
     attendanceRecords = apiAttendanceRecords.map(apiAttendanceRecordToUi);
 
     groups = normalizeGroups(await syncClinicDataCollection("groups", groups, [], normalizeGroups));
-    clinicalNotes = await syncClinicDataCollection("clinical-notes", clinicalNotes, [], (value) => Array.isArray(value) ? value : []);
+    const notes = await loadClinicDataFromBackend("clinical-notes", []);
+    if (session !== chartSession || activeClinicKey !== hydrationClinicKey) return false;
+    clinicalNotes = notes;
     groupDropIns = await syncClinicDataCollection("group-dropins", groupDropIns, [], (value) => Array.isArray(value) ? value : []);
     groupCompletions = await syncClinicDataCollection("group-completions", groupCompletions, [], (value) => Array.isArray(value) ? value : []);
     groupSessionOverrides = await syncClinicDataCollection("group-session-overrides", groupSessionOverrides, [], normalizeGroupSessionOverrides);
     sessionPacks = normalizeSessionPacks(await syncClinicDataCollection("session-packs", sessionPacks, [], normalizeSessionPacks));
     patientPacks = normalizePatientPacks(await syncClinicDataCollection("patient-packs", patientPacks, [], normalizePatientPacks));
     consentTemplates = await syncClinicDataCollection("consent-templates", consentTemplates, [], (value) => Array.isArray(value) ? value : []);
-    patientConsents = await syncClinicDataCollection("patient-consents", patientConsents, [], (value) => Array.isArray(value) ? value : []);
+    const consents = await loadClinicDataFromBackend("patient-consents", []);
+    if (session !== chartSession || activeClinicKey !== hydrationClinicKey) return false;
+    patientConsents = consents;
     ensurePatientConsentFiles();
     const localReminderActions = loadClinicState("reminder-actions", []);
     const syncedReminderActions = await syncClinicDataCollection("reminder-actions", reminderActions, [], (value) => Array.isArray(value) ? value : []);
@@ -12809,9 +12872,11 @@ async function hydrateFromApi(options = {}) {
     clinicLogo = await syncClinicDataCollection("clinic-logo", clinicLogo, "", (value) => typeof value === "string" ? value : "");
     syncPatientPackUsageFromAppointments({ persist: true });
     syncReminderLinksFromAppointments({ persist: true });
-    selectedPatientId = patients.some((patient) => String(patient.id) === String(selectedPatientId))
-      ? selectedPatientId
-      : patients[0]?.id || null;
+    if (session !== chartSession || activeClinicKey !== hydrationClinicKey) return false;
+    if (!byId(patients, selectedPatientId)) {
+      closePatientProfile();
+      selectedPatientId = null;
+    }
     saveClinicState("patients", patients);
     saveClinicState("practitioners", practitioners);
     saveClinicState("rooms", rooms);
@@ -13124,6 +13189,10 @@ function renderSession() {
 }
 
 function applyLoginState() {
+  if (!isAuthenticated) {
+    chartSession++;
+    closePatientProfile();
+  }
   document.body.classList.toggle("login-mode", !isAuthenticated);
 }
 
@@ -16862,7 +16931,7 @@ function consentBodyForPatient(template, patient, city = "", signatureDate = tod
 }
 
 function patientConsentById(id) {
-  return patientConsents.find((item) => item.id === id);
+  return patientConsents.find((item) => item.id === id && matchesChart(item.patientId));
 }
 
 function safeDocumentFileName(value) {
@@ -16937,6 +17006,7 @@ function ensurePatientConsentFile(consent) {
 }
 
 function ensurePatientConsentFiles() {
+  if (!isDemoClinic()) return;
   let changed = false;
   patientConsents = patientConsents.map((consent) => {
     const next = ensurePatientConsentFile(consent);
@@ -16960,6 +17030,7 @@ function downloadPatientConsentFile(consentId) {
   downloadDataUrlFile(consent.fileData, consent.fileName || "consentimiento-firmado.html");
 }
 async function revokePatientConsent(consentId) {
+  if (!isDemoClinic()) return showToast("Consentimientos en solo lectura por seguridad.", "warning");
   const consent = patientConsentById(consentId);
   if (!consent || consent.revoked) return;
   const confirmed = await showConfirm({
@@ -16982,6 +17053,7 @@ async function revokePatientConsent(consentId) {
 }
 
 async function deletePatientConsent(consentId) {
+  if (!isDemoClinic()) return showToast("Consentimientos en solo lectura por seguridad.", "warning");
   const consent = patientConsentById(consentId);
   if (!consent) return;
   const confirmed = await showConfirm({
@@ -17037,6 +17109,7 @@ function clearPatientConsentCanvas() {
   if (!drawing) return;
   drawing.context.clearRect(0, 0, drawing.canvas.width, drawing.canvas.height);
   drawing.canvas.dataset.hasSignature = "";
+  drawing.canvas.dataset.generation = crypto.randomUUID();
   clearFormError("#patient-consent-error");
 }
 
@@ -17046,7 +17119,9 @@ function loadPatientConsentSignature(signatureData = "") {
   clearPatientConsentCanvas();
   if (!signatureData) return;
   const image = new Image();
+  const generation = drawing.canvas.dataset.generation;
   image.addEventListener("load", () => {
+    if (generation !== drawing.canvas.dataset.generation) return;
     drawing.context.drawImage(image, 0, 0, drawing.canvas.width, drawing.canvas.height);
     drawing.canvas.dataset.hasSignature = "true";
   });
@@ -17260,6 +17335,8 @@ function hydratePatientConsentBody() {
 }
 
 function openPatientConsentDialog(consentId = "") {
+  if (!matchesChart(selectedPatientId) || (consentId && !patientConsentById(consentId))) return failChart();
+  if (!isDemoClinic() && !consentId) return showToast("Consentimientos en solo lectura por seguridad.", "warning");
   const dialog = $("#patient-consent-dialog");
   const form = $("#patient-consent-form");
   const patient = byId(patients, selectedPatientId);
@@ -17299,6 +17376,8 @@ function setupPatientConsentsAndPacks() {
   setupPatientConsentSignatureCanvas();
   $("#patient-consent-form")?.addEventListener("submit", (event) => {
     event.preventDefault();
+    if (!isDemoClinic()) return showToast("Consentimientos en solo lectura por seguridad.", "warning");
+    if (!matchesChart(selectedPatientId)) return failChart();
     const form = event.currentTarget;
     const patient = byId(patients, selectedPatientId);
     const existing = form.dataset.editingConsentId ? patientConsentById(form.dataset.editingConsentId) : null;
@@ -17736,7 +17815,7 @@ async function handleClinicalTemplateSelection(select, textarea) {
 }
 
 function clinicalNoteById(noteId) {
-  return clinicalNotes.find((note) => String(note.id) === String(noteId));
+  return clinicalNotes.find((note) => String(note.id) === String(noteId) && matchesChart(note.patientId));
 }
 
 function renderClinicalNoteAttachmentPanel(note) {
@@ -17780,6 +17859,7 @@ function openClinicalNoteDialog(noteId) {
 }
 
 async function deleteClinicalNoteById(noteId) {
+  if (!clinicalNoteById(noteId)) return failChart();
   const previousNotes = clinicalNotes.slice();
   clinicalNotes = clinicalNotes.filter((note) => String(note.id) !== String(noteId));
   try {
@@ -17822,11 +17902,16 @@ function setupPatientDetail() {
     event.preventDefault();
     const form = event.currentTarget;
     const content = form.elements.content.value.trim();
-    if (!content || !selectedPatientId) {
+    if (!matchesChart(selectedPatientId)) return failChart();
+    if (!content) {
       return;
     }
     const attachment = form.elements.attachment?.files?.[0];
 
+    const opened = chart;
+    const attachmentData = attachment ? await readFileAsDataUrl(attachment).catch(() => null) : "";
+    if (opened !== chart) return;
+    if (attachmentData === null || !matchesChart(opened.id)) return failChart();
     const previousNotes = clinicalNotes.slice();
     clinicalNotes = [
       {
@@ -17836,7 +17921,7 @@ function setupPatientDetail() {
         author: currentSessionName(),
         reason: form.elements.reason?.value.trim() || "",
         attachmentName: attachment?.name || "",
-        attachmentData: attachment ? await readFileAsDataUrl(attachment).catch(() => "") : "",
+        attachmentData,
         content
       },
       ...clinicalNotes
@@ -17844,9 +17929,11 @@ function setupPatientDetail() {
     try {
       await persistClinicalNotesState();
     } catch {
+      if (opened !== chart) return;
       clinicalNotes = previousNotes;
       return;
     }
+    if (opened !== chart) return;
     form.reset();
     renderPatientDetail();
   });
@@ -17863,13 +17950,16 @@ function setupPatientDetail() {
       return;
     }
     const attachment = form.elements.attachment?.files?.[0];
+    const opened = chart;
     const nextAttachmentData = attachment
-      ? await readFileAsDataUrl(attachment).catch(() => "")
+      ? await readFileAsDataUrl(attachment).catch(() => null)
       : form.elements.removeAttachment.checked
         ? ""
         : note.attachmentData || "";
+    if (opened !== chart) return;
+    if (nextAttachmentData === null || clinicalNoteById(selectedClinicalNoteId) !== note) return failChart();
     const previousNotes = clinicalNotes.slice();
-    clinicalNotes = clinicalNotes.map((item) => String(item.id) === String(note.id)
+    clinicalNotes = clinicalNotes.map((item) => item === note
       ? {
           ...item,
           date: form.elements.date.value || note.date || todayIso(),
@@ -17885,6 +17975,7 @@ function setupPatientDetail() {
     try {
       await persistClinicalNotesState({ toast: false });
     } catch (error) {
+      if (opened !== chart) return;
       clinicalNotes = previousNotes;
       $("#clinical-note-dialog-error").textContent = error.message;
       $("#clinical-note-dialog-error").classList.add("visible");
