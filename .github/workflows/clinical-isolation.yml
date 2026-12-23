@@ -17,7 +17,7 @@ jobs:
         with:
           persist-credentials: false
           path: klinia-critical
-          ref: f55770072af59698255ab1df265a095badeacf2a
+          ref: 32dc790f2f79b7c611f915654e119d1c4735c731
       - name: Prepare disposable runtime
         run: |
           python3 -m venv "$RUNNER_TEMP/fixture"

@@ -53,6 +53,17 @@ async function exercise(browser, mobile) {
     if (process.argv.includes("--hotfix")) {
       phase="critical isolation";
       await page.waitForLoadState("networkidle");
+      assert.ok(await page.evaluate(async () => {
+        const previous = patients;
+        const form = document.querySelector("#appointment-form");
+        try {
+          patients = previous.map(p=>({...p,name:"Homonym"}));
+          form.elements.patientSearch.value="Homonym";
+          let blocked=false;
+          try { await resolveAppointmentFormPatient(form) } catch {blocked=true}
+          return blocked && resolvePatientSuggestion(patientSuggestionLabel(patients[1]))[0]?.id===patients[1].id;
+        } finally { patients=previous; form.elements.patientSearch.value="" }
+      }));
       await open("a1","history");
       await fill("#clinical-note-form textarea","unsaved A");
       await click("#close-patient-detail");
@@ -96,6 +107,11 @@ async function exercise(browser, mobile) {
       }));
       await page.reload();
       await page.waitForFunction(()=>isAuthenticated && clinicalNotes.length===1);
+      for (const section of ["agenda","facturacion","rendimiento","configuracion","permisos","pacientes"]) {
+        if (await page.locator("#mobile-menu-toggle[aria-expanded=false]").isVisible()) await click("#mobile-menu-toggle");
+        await click("[data-section="+section+"]");
+        assert.equal(await page.evaluate(()=>activeSection),section);
+      }
       assert.ok(await page.evaluate(async()=>localStorage.getItem("klinia:clinic:backend-a:clinical-notes")==='[{"id":"local"}]'
         && await caches.has("klinia-legacy-fixture")));
       assert.deepEqual(errors,[]);
