@@ -272,10 +272,20 @@ def drill():
     for mode in ["--desktop", "--mobile"]:
         if mode == "--mobile":
             before = [read(fresh, key) for key in (consents, notes)]
+            current = other.get(drafts).json()
+            body = dict(initial, expected_revision=current["revision"], content="Synthetic restart marker")
+            assert other.put(drafts, json=body).status_code == 200
+            checkpoint = other.get(drafts).json()
+            assert checkpoint["content"] == body["content"]
             engine.dispose()
             wsl(PG+"pg_ctl", "-D", directory, "-l", directory+"/test.log", "-m", "fast", "-w", "restart")
             assert before == [read(fresh, key) for key in (consents, notes)]
             assert fresh.get(documents).json()[0]["data_url"] == pdf
+            assert other.get(drafts).json() == checkpoint
+            assert fresh.get(drafts).json()["content"] != body["content"]
+            assert other.put(drafts, json=body).status_code == 409
+            assert other.get(drafts).json() == checkpoint
+            print("PASS private draft survives restart and rejects stale replay")
             print("PASS PostgreSQL restart and exact collections")
         child = multiprocessing.get_context("spawn").Process(target=protected_instance, args=(mode, PASSWORD))
         child.start()

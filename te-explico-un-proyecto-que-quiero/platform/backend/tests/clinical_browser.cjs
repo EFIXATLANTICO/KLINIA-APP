@@ -315,8 +315,22 @@ async function exercise(browser, mobile) {
     await fill("#clinical-note-form textarea","unsaved fixture");
     await page.waitForSelector("#retry-draft:visible");
     await page.unroute(draftUrl);
+    phase="lost acknowledgement";
+    await page.route(draftUrl,async route=>{
+      const saved=await route.fetch();
+      assert.equal(saved.status(),200);
+      await route.abort();
+    },{times:1});
+    const lost=page.waitForEvent("requestfailed",req=>req.url()===draftUrl);
+    await click("#retry-draft");
+    await lost;
+    await page.waitForSelector("#retry-draft:visible");
     await click("#retry-draft");
     await page.waitForFunction(()=>document.querySelector("#draft-status").textContent.startsWith("Texto guardado"));
+    assert.deepEqual(errors,[[phase,409,"/patients/a1/note-draft"]]);
+    errors.length=0;
+    console.log("PASS lost acknowledgement: verified identical server draft without overwrite");
+    phase="renderer crash";
     assert.ok(await page.evaluate(()=>!Object.values(localStorage).some(x=>x.includes("unsaved fixture"))));
     const crashed = page.waitForEvent("crash");
     const session = await context.newCDPSession(page);

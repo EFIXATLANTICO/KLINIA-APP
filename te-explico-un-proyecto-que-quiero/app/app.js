@@ -415,8 +415,18 @@ async function syncDraft(draft) {
       while (draft.dirty && draftActive(draft)) {
         const {reason, content} = draft;
         draftStatus(draft, "Guardando texto…");
-        const saved = await backendRequest(path, {method:"PUT",
-          body:JSON.stringify({expected_revision:draft.revision, reason, content})});
+        let saved;
+        try {
+          saved = await backendRequest(path, {method:"PUT",
+            body:JSON.stringify({expected_revision:draft.revision, reason, content})});
+        } catch (error) {
+          if (error.status !== 409 || !draftActive(draft)) throw error;
+          // A lost response can leave the exact submitted text on the server.
+          const current = await backendRequest(path, {cache:"no-store"});
+          if (current.patient_id !== draft.id || !current.revision ||
+              current.content !== content || current.reason !== reason) throw error;
+          saved = current;
+        }
         if (!draftActive(draft) || saved.patient_id !== draft.id || !saved.revision) throw new Error();
         draft.revision = saved.revision;
         draft.dirty = content !== draft.content || reason !== draft.reason;
@@ -8748,17 +8758,35 @@ function setupLegalRepresentatives() {
   });
 }
 
+function verifiedDetailPatient() {
+  const matches = patients.filter(item => String(item.id) === String(selectedPatientId));
+  const patient = matches[0];
+  if (matches.length !== 1 || !patient?.id || !patient.name ||
+      (patient.clinicKey && patient.clinicKey !== activeClinicKey)) return null;
+  for (const items of [clinicalNotes, patientConsents]) {
+    const ids = new Set();
+    for (const item of items) {
+      if (!item.id || ids.has(String(item.id)) ||
+          (item.clinicKey && item.clinicKey !== activeClinicKey)) return null;
+      ids.add(String(item.id));
+    }
+  }
+  return patient;
+}
+
 function renderPatientDetail() {
   const detail = $("#patient-detail");
   // Fail closed: never display the next name with any part of the previous chart.
   detail.classList.add("hidden");
-  const patient = byId(patients, selectedPatientId);
-  if (!patient || !patientProfileOpen) {
+  if (!patientProfileOpen) {
     document.body.classList.remove("patient-profile-open");
     return false;
   }
   try {
+    const patient = verifiedDetailPatient();
+    if (!patient) throw new Error("Unverified chart");
     renderPatientContents(patient);
+    if (!samePatient(patient.id)) throw new Error("Chart binding mismatch");
     detail.classList.remove("hidden");
     return true;
   } catch {
